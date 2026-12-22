@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 struct ServerRow: Identifiable {
     let server: DNSServer
     let record: ServerTrackRecord?
-    /// 1 = fastest of the switched-on servers that answered in saved tests.
+    /// 1 = fastest of the switched-on servers with averages that can be compared.
     let speedRank: Int?
     let rankedCount: Int
 
@@ -29,17 +29,24 @@ struct ServerRow: Identifiable {
     static func build(servers: [DNSServer], records: [UUID: ServerTrackRecord]) -> [ServerRow] {
         let answered = servers
             .filter(\.isEnabled)
-            .compactMap { server in records[server.id].flatMap { $0.hasAnswers ? (server.id, $0.average) : nil } }
+            .compactMap { server in records[server.id].flatMap { $0.hasAnswers && $0.isComparable ? (server.id, $0.average) : nil } }
             .sorted { $0.1 < $1.1 }
         var rankByID: [UUID: Int] = [:]
         for (index, entry) in answered.enumerated() { rankByID[entry.0] = index + 1 }
         return servers.map { ServerRow(server: $0, record: records[$0.id], speedRank: rankByID[$0.id], rankedCount: answered.count) }
+    }
+
+    /// The fastest and slowest average, for the bars' colours and lengths.
+    static func range(of rows: [ServerRow]) -> (low: Double, high: Double) {
+        let averages = rows.compactMap(\.record).filter(\.isComparable).map(\.average).filter(\.isFinite)
+        return (averages.min() ?? 1, averages.max() ?? 1)
     }
 }
 
 struct ServersView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var networks: NetworkStore
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
 
     @AppStorage("serverStatsScope") private var scope: HistoryScope = .all
     /// nil until the user picks (see `networkScope`).
@@ -79,7 +86,14 @@ struct ServersView: View {
     }
 
     private struct RecordsKey: Hashable {
-        let runs: [UUID]
+        /// The saved tests, with what can still change in them.
+        struct SavedTest: Hashable {
+            let id: UUID
+            let retested: Date?
+            let checked: Date?
+        }
+
+        let runs: [SavedTest]
         let scope: HistoryScope
         let metric: RankingMetric
         let servers: [String]
@@ -87,7 +101,8 @@ struct ServersView: View {
     }
 
     private var recordsKey: RecordsKey {
-        RecordsKey(runs: store.history.map(\.id), scope: scope, metric: store.settings.rankingMetric,
+        RecordsKey(runs: store.history.map { RecordsKey.SavedTest(id: $0.id, retested: $0.retest?.date, checked: $0.destinationCheck?.date) },
+                   scope: scope, metric: store.settings.rankingMetric,
                    servers: store.servers.map { "\($0.id)|\($0.matchKey)" },
                    network: networkScope == .thisNetwork ? networks.currentID ?? "" : nil)
     }
@@ -111,29 +126,36 @@ struct ServersView: View {
         return store.history.filter { $0.networkID == id }
     }
 
+    /// Whether the filter and the search show `server`.
+    private func isShown(_ server: DNSServer) -> Bool {
+        let matchesFilter = switch filter {
+        case .all: true
+        case .enabled: server.isEnabled
+        case .disabled: !server.isEnabled
+        case .udp: server.proto == .udp
+        case .dot: server.proto == .dot
+        case .doh: server.proto == .doh
+        }
+        return matchesFilter && (search.isEmpty || [server.name, server.address, server.provider].contains {
+            $0.localizedCaseInsensitiveContains(search)
+        })
+    }
+
+    private var shownIDs: Set<DNSServer.ID> { Set(store.servers.filter(isShown).map(\.id)) }
+    /// What buttons act on. A selected server the filter or search hides stays selected, but nothing happens to it.
+    private var shownSelection: Set<DNSServer.ID> { selection.intersection(shownIDs) }
+
     private func visible(_ rows: [ServerRow]) -> [ServerRow] {
-        var list = rows.filter { row in
-            switch filter {
-            case .all: true
-            case .enabled: row.server.isEnabled
-            case .disabled: !row.server.isEnabled
-            case .udp: row.server.proto == .udp
-            case .dot: row.server.proto == .dot
-            case .doh: row.server.proto == .doh
-            }
-        }
-        if !search.isEmpty {
-            list = list.filter {
-                $0.server.name.localizedCaseInsensitiveContains(search)
-                    || $0.server.address.localizedCaseInsensitiveContains(search)
-                    || $0.server.provider.localizedCaseInsensitiveContains(search)
-            }
-        }
+        var list = rows.filter { isShown($0.server) }
         if !sortOrder.isEmpty {
             list.sort(using: sortOrder)
             let statColumns: [PartialKeyPath<ServerRow>] = [\ServerRow.averageSort, \ServerRow.successSort, \ServerRow.testsSort]
+            // Averages that can't be compared, then servers without saved tests, go last in either order.
             if let key = sortOrder.first?.keyPath, statColumns.contains(key) {
-                list = list.filter { $0.record != nil } + list.filter { $0.record == nil }
+                let groups = Dictionary(grouping: list) { row in
+                    row.record.map { $0.isComparable || key != \ServerRow.averageSort ? 0 : 1 } ?? 2
+                }
+                list = (0...2).flatMap { groups[$0] ?? [] }
             }
         }
         return list
@@ -142,9 +164,7 @@ struct ServersView: View {
     var body: some View {
         let rows = ServerRow.build(servers: store.servers, records: records)
         let shown = visible(rows)
-        let averages = rows.compactMap { $0.record?.average }.filter(\.isFinite)
-        let low = averages.min() ?? 1
-        let high = averages.max() ?? 1
+        let (low, high) = ServerRow.range(of: rows)
 
         VStack(spacing: 0) {
             header
@@ -171,12 +191,18 @@ struct ServersView: View {
                     HStack(spacing: 10) {
                         ServerAvatar(name: row.server.avatarName, color: row.server.color, isSystem: row.server.isSystem, size: 26)
                         VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 6) {
-                                Text(row.server.name).fontWeight(.medium).lineLimit(1)
-                                if row.server.isSystem { TagLabel(text: "AUTO", color: .blue) }
-                            }
-                            if !row.server.notes.isEmpty {
-                                Text(row.server.notes).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            let note = note(for: row.server)
+                            let isCurrent = !row.server.isSystem && dns.current.uses(row.server)
+                            Text(row.server.name).fontWeight(.medium).lineLimit(1)
+                            if row.server.isSystem || isCurrent || !note.isEmpty {
+                                HStack(spacing: 5) {
+                                    if row.server.isSystem {
+                                        TagLabel(text: "AUTO", color: .blue).fixedSize().help(systemHelp)
+                                    } else if isCurrent {
+                                        TagLabel(text: "CURRENT", color: .blue).fixedSize().help("The DNS your Mac uses now")
+                                    }
+                                    Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(note)
+                                }
                             }
                         }
                     }
@@ -218,13 +244,13 @@ struct ServersView: View {
                 }
             }
             .rowContextMenu(primaryActionName: "Edit") { ids in
-                contextMenu(for: ids)
+                contextMenu(for: ids.intersection(shownIDs))
             } primaryAction: { ids in
                 if let id = ids.first { edit(id) }
             }
             .rowAccessibilityLabel(accessibilityLabel)
             .emptyState { emptyState }
-            .sectionDeleteCommand { requestDelete(selection) }
+            .sectionDeleteCommand { requestDelete(shownSelection) }
         }
         .sectionChrome(title: "DNS Servers") { toolbar }
         .onChange(of: recordsKey, initial: true) { _, _ in rebuildRecords() }
@@ -290,9 +316,9 @@ struct ServersView: View {
             Spacer()
 
             Group {
-                Button("All On") { store.setServers(Set(visible(ServerRow.build(servers: store.servers, records: records)).map(\.id)), enabled: true) }
-                Button("All Off") { store.setServers(Set(visible(ServerRow.build(servers: store.servers, records: records)).map(\.id)), enabled: false) }
-                TestOnlyButton(ids: selection) {
+                Button("All On") { store.setServers(shownIDs, enabled: true) }
+                Button("All Off") { store.setServers(shownIDs, enabled: false) }
+                TestOnlyButton(ids: shownSelection) {
                     Label("Test Selected", systemImage: "play.fill")
                 }
                 .help("Run a test with only the selected servers")
@@ -307,10 +333,11 @@ struct ServersView: View {
 
     /// Summary of saved tests with tools to find and remove slow servers.
     private func speedBar(rows: [ServerRow]) -> some View {
-        let ranked = rows.filter { $0.server.isEnabled && ($0.record?.hasAnswers ?? false) }.sorted { $0.averageSort < $1.averageSort }
+        let ranked = rows.filter { $0.speedRank != nil }.sorted { $0.averageSort < $1.averageSort }
         let history = networkHistory
         let testCount = scope.runs(from: history).count
-        return HStack(spacing: 12) {
+        let selected = shownSelection
+        let sources = Group {
             Image(systemName: "chart.bar.xaxis")
                 .foregroundStyle(.secondary)
             Picker("Average speed from", selection: $scope) {
@@ -328,7 +355,8 @@ struct ServersView: View {
             .fixedSize()
             .accessibilityLabel("Network")
             .help(networks.current.map { "“This network” only counts tests run on \($0.name)." } ?? "You're not connected to a network right now.")
-
+        }
+        let notes = HStack(spacing: 12) {
             if history.isEmpty {
                 Text("No saved tests on this network yet.")
                     .font(.callout)
@@ -358,13 +386,14 @@ struct ServersView: View {
                 Color.clear.frame(width: 0, height: 0)
             }
             .layoutPriority(-1)
-
-            Spacer(minLength: 8)
-
-            if !selection.isEmpty {
-                Button("Switch Off \(selection.count)") { store.setServers(selection, enabled: false) }
+        }
+        // Only what the rest leaves free, so it never pushes the buttons to another row.
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+        let tools = Group {
+            if !selected.isEmpty {
+                Button("Switch Off \(selected.count)") { store.setServers(selected, enabled: false) }
                     .help("Keep the selected servers in the list but leave them out of tests")
-                Button("Delete \(selection.count)…", role: .destructive) { requestDelete(selection) }
+                Button("Delete \(selected.count)…", role: .destructive) { requestDelete(selected) }
             }
 
             Menu("Select") {
@@ -379,9 +408,8 @@ struct ServersView: View {
                 Button("Clear Selection") { selection.removeAll() }
                     .disabled(selection.isEmpty)
             }
-            .fixedSize()
             .disabled(records.isEmpty)
-            .help("Select servers that are switched on, so you can switch them off or delete them. Your current system DNS is never auto-selected.")
+            .help("Select servers that are switched on, so you can switch them off or delete them. The DNS your Mac uses is never auto-selected.")
 
             Button {
                 showTrim = true
@@ -391,6 +419,24 @@ struct ServersView: View {
             .buttonStyle(.borderedProminent)
             .disabled(records.isEmpty)
             .help("Review your servers from slowest to fastest and remove the slow ones")
+        }
+        .fixedSize()
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                sources
+                notes
+                tools
+            }
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    sources
+                    notes
+                }
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    tools
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -420,27 +466,40 @@ struct ServersView: View {
     private func accessibilityLabel(_ row: ServerRow) -> String {
         var parts = [row.server.name, row.server.isSystem ? row.server.displayAddress : row.server.address,
                      row.server.isEnabled ? "switched on" : "switched off"]
-        if let record = row.record, record.hasAnswers { parts.append("average \(Format.ms(record.average))") }
+        if let record = row.record, record.hasAnswers {
+            parts.append("average \(Format.ms(record.average))\(record.isComparable ? "" : ", \(record.modesNote)")")
+        }
         return parts.joined(separator: ", ")
+    }
+
+    /// The note saved with the system row says it's what your Mac uses, which isn't so with an encrypted DNS.
+    private func note(for server: DNSServer) -> String {
+        server.isSystem && dns.current.encrypted != nil ? "From your network settings (usually your router or ISP)" : server.notes
+    }
+
+    private var systemHelp: String {
+        "Tests the DNS address in your Mac's network settings, whatever it is at the time."
+            + (dns.current.encrypted.map { " Your Mac uses encrypted DNS instead: \($0.name)." } ?? "")
     }
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
+        let selected = shownSelection
         ToolbarItemGroup(placement: .primaryAction) {
             Button { addNew() } label: { Label("Add Server", systemImage: "plus") }
                 .help("Add a DNS server")
-            Button { if let id = selection.first { edit(id) } } label: { Label("Edit", systemImage: "pencil") }
-                .disabled(selection.count != 1)
+            Button { if let id = selected.first { edit(id) } } label: { Label("Edit", systemImage: "pencil") }
+                .disabled(selected.count != 1)
                 .help("Edit the selected server")
-            Button { requestDelete(selection) } label: { Label("Delete", systemImage: "trash") }
-                .disabled(selection.isEmpty)
+            Button { requestDelete(selected) } label: { Label("Delete", systemImage: "trash") }
+                .disabled(selected.isEmpty)
                 .help("Delete the selected servers")
             Menu {
                 Button("Trim Slowest Servers…") { showTrim = true }
                     .disabled(records.isEmpty)
                 Button("Add Detected System DNS Servers") { addSystemServers() }
-                Button("Diagnose Selected Server…") { diagnosing = store.servers.first { selection.count == 1 && selection.contains($0.id) } }
-                    .disabled(selection.count != 1)
+                Button("Diagnose Selected Server…") { diagnosing = store.servers.first { selected.contains($0.id) } }
+                    .disabled(selected.count != 1)
                 Divider()
                 Button("Import Servers…") { importServers() }
                 Button("Export Servers…") {
@@ -475,11 +534,11 @@ struct ServersView: View {
     }
 
     private func quickSelect(_ kind: QuickSelect, rows: [ServerRow]) {
-        let candidates = rows.filter { $0.server.isEnabled && !$0.server.isSystem }
+        let candidates = rows.filter { $0.server.isEnabled && !$0.server.isSystem && !dns.current.uses($0.server) }
         let picked: [ServerRow]
         switch kind {
         case .slowest(let count):
-            picked = Array(candidates.filter { $0.record != nil }.sorted { $0.averageSort > $1.averageSort }.prefix(count))
+            picked = Array(candidates.filter { $0.record?.isComparable == true }.sorted { $0.averageSort > $1.averageSort }.prefix(count))
         case .unreliable:
             picked = candidates.filter { row in row.record.map { $0.lookups > 0 && $0.successRate < 0.95 } ?? false }
         case .neverAnswered:
@@ -547,13 +606,20 @@ struct ServersView: View {
 
     private func importServers() {
         guard let data = Exporter.open(types: [.json, .plainText, .commaSeparatedText, .text]) else { return }
-        let parsed = Exporter.parseServers(data)
-        guard !parsed.isEmpty else {
-            message = "No DNS servers were found in that file. Use an exported JSON file, or a text file with one address per line (optionally “Name, address”)."
+        let found = Exporter.parseServers(data)
+        guard !found.servers.isEmpty else {
+            message = "No DNS servers were found in that file. Use a list saved with Export Servers…, or a text file with one address per line (optionally “Name, address”)."
             return
         }
-        let added = store.addServers(parsed)
-        message = "Imported \(added) server\(added == 1 ? "" : "s")\(parsed.count > added ? " (\(parsed.count - added) already in the list)" : "")."
+        let added = store.addServers(found.servers)
+        let known = found.servers.count - added
+        var text = "Imported \(Format.count(added, "server"))\(known > 0 ? " (\(known) already in the list)" : "")."
+        if let first = found.skipped.first?.prefix(60) {
+            let count = found.skipped.count
+            text += count == 1 ? " One other had no DNS address and was left out: “\(first)”."
+                : " \(count.formatted()) others had no DNS address and were left out, such as “\(first)”."
+        }
+        message = text
     }
 }
 
@@ -593,13 +659,17 @@ struct AverageSpeedCell: View {
                     Text(Format.ms(record.average))
                         .font(.body.monospacedDigit().weight(.semibold))
                         .frame(minWidth: 62, alignment: .trailing)
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule()
-                            .fill(Heat.logColor(for: record.average, low: low, high: high))
-                            .frame(width: 56 * CGFloat(Heat.barFraction(for: record.average, low: low, high: high)))
+                    if record.isComparable {
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(0.08))
+                            Capsule()
+                                .fill(Heat.logColor(for: record.average, low: low, high: high))
+                                .frame(width: 56 * CGFloat(Heat.barFraction(for: record.average, low: low, high: high)))
+                        }
+                        .frame(width: 56, height: 6)
+                    } else {
+                        Text(record.modesNote).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .frame(width: 56, height: 6)
                     if row.isFastest {
                         Image(systemName: "bolt.fill").foregroundStyle(.green).help("Fastest switched-on server in these tests")
                     } else if row.isSlow {
@@ -626,7 +696,13 @@ struct AverageSpeedCell: View {
     }
 
     private func tooltip(_ record: ServerTrackRecord) -> String {
-        var parts = ["Average of \(record.answered.formatted()) answered lookup\(record.answered == 1 ? "" : "s") in \(record.tests) test\(record.tests == 1 ? "" : "s") (\(scope.summary(on: network)))"]
+        var parts = ["Average of \(Format.count(record.answered, "answered lookup")) in \(Format.count(record.tests, "test")) (\(scope.summary(on: network)))"]
+        if abs(record.average - record.plainAverage) >= 0.05 {
+            parts.append("\(Format.ms(record.plainAverage)) before adjusting for the test modes it was in, so servers compare fairly")
+        }
+        if !record.isComparable {
+            parts.append("Can't be compared with the others: none of them was in the same kind of test")
+        }
         if let rank = row.speedRank { parts.append("#\(rank) of \(row.rankedCount) by average") }
         parts.append("\(Format.percent(record.successRate)) answered")
         if record.wins > 0 { parts.append("won \(record.wins) test\(record.wins == 1 ? "" : "s")") }
@@ -642,6 +718,7 @@ struct ServerEditor: View {
     let isNew: Bool
     let onSave: (DNSServer) -> Void
 
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
     @Environment(\.dismiss) private var dismiss
     @State private var test: TestState = .idle
 
@@ -652,27 +729,21 @@ struct ServerEditor: View {
         case failure(String)
     }
 
+    private var systemText: String {
+        "Follows the DNS address in your Mac's network settings."
+            + (dns.current.encrypted.map { " Your Mac uses encrypted DNS instead: \($0.name)." } ?? "")
+    }
+
     private var validationMessage: String? {
         if server.name.trimmingCharacters(in: .whitespaces).isEmpty { return "Give the server a name." }
-        if server.isSystem { return nil }
-        let address = server.address.trimmingCharacters(in: .whitespaces)
+        var typed = server
+        typed.address = typed.address.trimmingCharacters(in: .whitespaces)
+        if typed.hasUsableAddress { return nil }
         switch server.proto {
-        case .udp:
-            if address.isEmpty { return "Enter the server's IP address." }
-            if !SocketAddress.isIPAddress(address), DomainParser.normalize(address) == nil {
-                return "That doesn't look like an IP address or host name."
-            }
-        case .dot:
-            if address.isEmpty { return "Enter the server's host name, e.g. dns.quad9.net." }
-            if !SocketAddress.isIPAddress(address), DomainParser.normalize(address) == nil {
-                return "That doesn't look like a host name or IP address."
-            }
-        case .doh:
-            guard let url = URL(string: address), url.scheme?.lowercased() == "https", url.host != nil else {
-                return "Enter a full https:// URL, e.g. https://dns.example.com/dns-query"
-            }
+        case .udp: return typed.address.isEmpty ? "Enter the server's IP address." : "That doesn't look like an IP address or host name."
+        case .dot: return typed.address.isEmpty ? "Enter the server's host name, e.g. dns.quad9.net." : "That doesn't look like a host name or IP address."
+        case .doh: return "Enter a full https:// URL, e.g. https://dns.example.com/dns-query"
         }
-        return nil
     }
 
     var body: some View {
@@ -681,9 +752,10 @@ struct ServerEditor: View {
                 ServerAvatar(name: server.avatarName.isEmpty ? "?" : server.avatarName, color: server.color, isSystem: server.isSystem, size: 44)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isNew ? "Add DNS Server" : "Edit DNS Server").font(.title3.weight(.bold))
-                    Text(server.isSystem ? "Follows the DNS server your Mac is using." : "Any public or private resolver you want to compare.")
+                    Text(server.isSystem ? systemText : "Any public or private resolver you want to compare.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }

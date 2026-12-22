@@ -164,13 +164,14 @@ private struct WhoAnsweredCard: View {
                  detail: identity.locationEvidence ?? "No airport-style code in the server’s names"),
             Fact(title: "Outgoing address", icon: "arrow.up.right.circle", value: identity.egressIP ?? "Not reported",
                  detail: egressDetail, monospaced: identity.egressIP != nil),
-            Fact(title: "Reverse DNS", icon: "arrow.uturn.backward.circle", value: identity.reverseName ?? "None",
-                 detail: "Name registered for the outgoing address", monospaced: identity.reverseName != nil),
+            Fact(title: "Reverse DNS", icon: "arrow.uturn.backward.circle", value: identity.reverseName ?? (identity.knowsReverseName ? "None" : "Unknown"),
+                 detail: identity.knowsReverseName ? "Name registered for the outgoing address" : "The question that shows it got no answer",
+                 monospaced: identity.reverseName != nil),
             Fact(title: "Server instance", icon: "server.rack", value: identity.instance ?? "Not reported",
                  detail: "From id.server or hostname.bind", monospaced: identity.instance != nil),
-            Fact(title: "Client subnet (ECS)", icon: "person.crop.circle.badge.questionmark", value: identity.ecsSubnet ?? "Not sent",
-                 detail: identity.ecsSubnet == nil ? "Your address isn’t passed on to websites’ DNS servers"
-                     : "Part of your address is passed on so websites can pick a nearby server",
+            Fact(title: "Client subnet (ECS)", icon: "person.crop.circle.badge.questionmark", value: identity.ecsSubnet ?? (identity.knowsSubnet ? "Not sent" : "Unknown"),
+                 detail: identity.ecsSubnet != nil ? "Part of your address is passed on so websites can pick a nearby server"
+                     : identity.knowsSubnet ? "Your address isn’t passed on to websites’ DNS servers" : "The question that shows it got no answer",
                  monospaced: identity.ecsSubnet != nil),
         ]
     }
@@ -190,7 +191,7 @@ private struct WhoAnsweredCard: View {
             }
         }
         .font(.callout)
-        .help("DNS Pulse sends one lookup to \(InterceptionCheck.probeAddress), an address where no server exists. If it is answered, something on your network is intercepting DNS.")
+        .help(InterceptionCheck.explanation)
     }
 }
 

@@ -252,6 +252,7 @@ struct GridModel {
         if !query.isEmpty {
             order_ = order_.filter {
                 domains[$0].localizedCaseInsensitiveContains(query)
+                    || DomainParser.readable(domains[$0]).localizedCaseInsensitiveContains(query)
                     || (categories[domains[$0]]?.title.localizedCaseInsensitiveContains(query) ?? false)
             }
         }
@@ -284,19 +285,23 @@ struct GridModel {
         var columnCount = [Int](repeating: 0, count: n)
         var wins = [Int](repeating: 0, count: n)
         var none = [Int](repeating: 0, count: n)
+        // With connection times, a website a server couldn't reach counts as the best time for it plus what that server
+        // takes longer on average, as in the ranking (see `DestinationReport.connectionTimes(of:in:)`).
+        let measured = destinations == nil ? [] : order_.filter { best[$0].isFinite }
+        let base = measured.isEmpty ? 0 : measured.reduce(0) { $0 + best[$1] } / Double(measured.count)
         for r in order_ {
             if let c = bestCol[r] { wins[c] += 1 }
             for c in 0..<n {
                 let value = values[r * n + c]
                 if value.isFinite {
-                    columnSum[c] += value
+                    columnSum[c] += destinations == nil ? value : value - best[r]
                     columnCount[c] += 1
                 } else if value.isInfinite {
                     none[c] += 1
                 }
             }
         }
-        colMean = (0..<n).map { columnCount[$0] > 0 ? columnSum[$0] / Double(columnCount[$0]) : (none[$0] > 0 ? .infinity : .nan) }
+        colMean = (0..<n).map { columnCount[$0] > 0 ? base + columnSum[$0] / Double(columnCount[$0]) : (none[$0] > 0 ? .infinity : .nan) }
         colWins = wins
         colNoAnswer = none
 
@@ -525,7 +530,7 @@ struct NameCell: View {
             RoundedRectangle(cornerRadius: 1.5)
                 .fill(category?.color ?? Color.secondary.opacity(0.3))
                 .frame(width: 3, height: max(8, rowHeight - 10))
-            Text(domain)
+            Text(DomainParser.readable(domain))
                 .font(.system(size: dense ? 11 : 12))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -651,6 +656,7 @@ struct InspectorText: View {
     private func cell(_ r: Int, _ c: Int) -> some View {
         let server = model.servers[c]
         let domain = model.domains[r]
+        let site = DomainParser.readable(domain)
         let value = model.value(r, c)
         let stat = server.domainStats[domain]
         var long = "", medium = "", short = ""
@@ -661,35 +667,35 @@ struct InspectorText: View {
             let best = model.rowBest[r]
             let bestName = model.rowBestCol[r].map { model.servers[$0].name } ?? "best"
             let versus = rank == 1 ? "soonest" : "+\(Format.ms(value - best)) vs \(bestName)"
-            long = "\(server.name) › \(domain) · lookup \(Format.ms(lookup)) + 3 × connection \(Format.ms(connection)) = \(Format.ms(value)) · \(versus)"
-            medium = "\(server.name) › \(domain) · \(Format.ms(value)) · \(rank == 1 ? "soonest" : "+\(Format.ms(value - best))")"
-            short = "\(server.name) › \(domain) · \(Format.ms(value))"
+            long = "\(server.name) › \(site) · lookup \(Format.ms(lookup)) + 3 × connection \(Format.ms(connection)) = \(Format.ms(value)) · \(versus)"
+            medium = "\(server.name) › \(site) · \(Format.ms(value)) · \(rank == 1 ? "soonest" : "+\(Format.ms(value - best))")"
+            short = "\(server.name) › \(site) · \(Format.ms(value))"
         } else if model.source.usesConnections {
             let addresses = server.destinations?[domain]?.joined(separator: ", ") ?? "no address"
             if value.isNaN {
-                long = "\(server.name) › \(domain) · no server address from this DNS"
+                long = "\(server.name) › \(site) · no server address from this DNS"
                 medium = long
-                short = "\(server.name) › \(domain) · no address"
+                short = "\(server.name) › \(site) · no address"
             } else if value.isInfinite {
-                long = "\(server.name) › \(domain) · couldn't connect to \(addresses)"
-                medium = "\(server.name) › \(domain) · couldn't connect"
+                long = "\(server.name) › \(site) · couldn't connect to \(addresses)"
+                medium = "\(server.name) › \(site) · couldn't connect"
                 short = medium
             } else {
                 let rank = 1 + (0..<model.n).filter { model.value(r, $0).isFinite && model.value(r, $0) < value }.count
                 let best = model.rowBest[r]
                 let bestName = model.rowBestCol[r].map { model.servers[$0].name } ?? "nearest"
                 let versus = rank == 1 ? "nearest" : "+\(Format.ms(value - best)) vs \(bestName)"
-                long = "\(server.name) › \(domain) · server \(addresses) · connects in \(Format.ms(value)) · \(versus)"
-                medium = "\(server.name) › \(domain) · \(Format.ms(value)) · \(rank == 1 ? "nearest" : "+\(Format.ms(value - best))")"
-                short = "\(server.name) › \(domain) · \(Format.ms(value))"
+                long = "\(server.name) › \(site) · server \(addresses) · connects in \(Format.ms(value)) · \(versus)"
+                medium = "\(server.name) › \(site) · \(Format.ms(value)) · \(rank == 1 ? "nearest" : "+\(Format.ms(value - best))")"
+                short = "\(server.name) › \(site) · \(Format.ms(value))"
             }
         } else if value.isNaN {
-            long = "\(server.name) › \(domain) · \(server.leftOut?[domain] == nil ? "not tested yet" : "left out: refuses made-up names here, but answers the real website")"
-            medium = "\(server.name) › \(domain) · \(server.leftOut?[domain] == nil ? "not tested yet" : "left out")"
+            long = "\(server.name) › \(site) · \(server.leftOut?[domain] == nil ? "not tested yet" : "left out: refuses made-up names here, but answers the real website")"
+            medium = "\(server.name) › \(site) · \(server.leftOut?[domain] == nil ? "not tested yet" : "left out")"
             short = medium
         } else if value.isInfinite {
-            long = "\(server.name) › \(domain) · no answer (\(stat?.failures ?? 0) of \(stat?.attempts ?? 0) lookups failed)"
-            medium = "\(server.name) › \(domain) · no answer"
+            long = "\(server.name) › \(site) · no answer (\(stat?.failures ?? 0) of \(stat?.attempts ?? 0) lookups failed)"
+            medium = "\(server.name) › \(site) · no answer"
             short = medium
         } else {
             let answered = model.answeredCount(row: r)
@@ -698,9 +704,9 @@ struct InspectorText: View {
             let bestName = model.rowBestCol[r].map { model.servers[$0].name } ?? "fastest"
             let versus = rank == 1 ? "fastest" : "+\(Format.ms(value - best)) vs \(bestName)"
             let failures = (stat?.failures ?? 0) > 0 ? " · \(stat!.failures) of \(stat!.attempts) lookups failed" : ""
-            long = "\(server.name) · \(server.shortAddress) · \(server.proto.shortTitle) › \(domain)   \(Format.ms(value)) · \(Self.ordinal(rank)) of \(answered) · \(versus) · site avg \(Format.ms(model.rowMean[r]))\(failures)"
-            medium = "\(server.name) › \(domain) · \(Format.ms(value)) · \(Self.ordinal(rank)) of \(answered) · \(rank == 1 ? "fastest" : "+\(Format.ms(value - best)) vs fastest")"
-            short = "\(server.name) › \(domain) · \(Format.ms(value))"
+            long = "\(server.name) · \(server.shortAddress) · \(server.proto.shortTitle) › \(site)   \(Format.ms(value)) · \(Self.ordinal(rank)) of \(answered) · \(versus) · site avg \(Format.ms(model.rowMean[r]))\(failures)"
+            medium = "\(server.name) › \(site) · \(Format.ms(value)) · \(Self.ordinal(rank)) of \(answered) · \(rank == 1 ? "fastest" : "+\(Format.ms(value - best)) vs fastest")"
+            short = "\(server.name) › \(site) · \(Format.ms(value))"
         }
         return HStack(spacing: 6) {
             ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 14)
@@ -714,7 +720,8 @@ struct InspectorText: View {
 
     private func website(_ r: Int) -> some View {
         let domain = model.domains[r]
-        var long = domain, short = domain
+        let site = DomainParser.readable(domain)
+        var long = site, short = site
         if let b = model.rowBestCol[r], let w = model.rowWorstCol[r] {
             let ratio = model.rowBest[r] > 0 ? model.rowWorst[r] / model.rowBest[r] : 1
             let category = categories[domain].map { " · \($0.title)" } ?? ""
@@ -723,8 +730,8 @@ struct InspectorText: View {
             case .connection: ("nearest", "farthest", "connected")
             case .combined: ("soonest", "latest", "measured")
             }
-            long = "\(domain)\(category) · \(low) \(model.servers[b].name) \(Format.ms(model.rowBest[r])) · \(high) \(model.servers[w].name) \(Format.ms(model.rowWorst[r])) (\(String(format: "%.1f", ratio))×) · avg \(Format.ms(model.rowMean[r])) · \(model.answeredCount(row: r)) of \(model.n) \(done)"
-            short = "\(domain) · \(Format.msValue(model.rowBest[r]))–\(Format.msValue(model.rowWorst[r])) ms"
+            long = "\(site)\(category) · \(low) \(model.servers[b].name) \(Format.ms(model.rowBest[r])) · \(high) \(model.servers[w].name) \(Format.ms(model.rowWorst[r])) (\(String(format: "%.1f", ratio))×) · avg \(Format.ms(model.rowMean[r])) · \(model.answeredCount(row: r)) of \(model.n) \(done)"
+            short = "\(site) · \(Format.msValue(model.rowBest[r]))–\(Format.msValue(model.rowWorst[r])) ms"
         }
         return ViewThatFits(in: .horizontal) {
             Label(long, systemImage: "globe")
@@ -736,9 +743,13 @@ struct InspectorText: View {
         let server = model.servers[c]
         let mean = model.colMean[c]
         let sites = model.rowOrder.count
-        let isConnection = model.source.usesConnections
-        let long = "\(server.name) · \(server.shortAddress) · avg \(isConnection ? "connection " : "")\(Format.ms(mean)) over \(sites) website\(sites == 1 ? "" : "s") · \(isConnection ? "nearest" : "fastest") on \(model.colWins[c]) · \(isConnection ? "couldn't connect" : "no answer") on \(model.colNoAnswer[c])"
-        let short = "\(server.name) · avg \(Format.ms(mean)) · \(isConnection ? "nearest" : "fastest") on \(model.colWins[c])"
+        let (what, best, missing) = switch model.source {
+        case .lookup: ("", "fastest", "no answer")
+        case .connection: ("connection ", "nearest", "couldn't connect")
+        case .combined: ("lookup + connection ", "soonest", "not measured")
+        }
+        let long = "\(server.name) · \(server.shortAddress) · avg \(what)\(Format.ms(mean)) over \(Format.count(sites, "website")) · \(best) on \(model.colWins[c]) · \(missing) on \(model.colNoAnswer[c])"
+        let short = "\(server.name) · avg \(Format.ms(mean)) · \(best) on \(model.colWins[c])"
         return HStack(spacing: 6) {
             ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 14)
             ViewThatFits(in: .horizontal) {
@@ -860,7 +871,7 @@ struct WebsiteDrillDown: View {
             HStack(spacing: 8) {
                 if let category { CategoryIcon(category: category, size: 20) }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(domain).font(.headline)
+                    Text(DomainParser.readable(domain)).font(.headline)
                     Text(model.source == .combined
                          ? "\(model.n) server\(model.n == 1 ? "" : "s") · lookup time plus three trips to the server each one pointed to"
                          : model.source == .connection

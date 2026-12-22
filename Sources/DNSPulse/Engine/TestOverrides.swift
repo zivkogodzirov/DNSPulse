@@ -40,16 +40,16 @@ struct TestOverrides {
 
     var summary: String {
         var parts: [String] = []
-        if let rounds { parts.append("\(rounds) round\(rounds == 1 ? "" : "s")") }
-        if let websiteCount { parts.append("\(websiteCount) websites") }
+        if let rounds { parts.append(Format.count(rounds, "round")) }
+        if let websiteCount { parts.append(Format.count(websiteCount, "website")) }
         return parts.joined(separator: ", ")
     }
 }
 
 extension BenchmarkEngine {
     /// Starts a test with the enabled servers, or only `onlyServers` when given, using `overrides` instead of the
-    /// saved settings where given.
-    func start(store: AppStore, overrides: TestOverrides, onlyServers: Set<UUID>? = nil, options: RunOptions = RunOptions(), onSaved: ((BenchmarkRun) -> Void)? = nil) {
+    /// saved settings where given. `onDone` gets the saved test, or nil when no server answered.
+    func start(store: AppStore, overrides: TestOverrides, onlyServers: Set<UUID>? = nil, options: RunOptions = RunOptions(), onDone: ((BenchmarkRun?) -> Void)? = nil) {
         let settings = overrides.applied(to: store.settings)
         let domains = overrides.domains
             ?? overrides.websiteCount.map { Array(store.enabledWebsites.map(\.domain).prefix(max(1, $0))) }
@@ -58,10 +58,11 @@ extension BenchmarkEngine {
         pendingOptions = options
         defer { pendingOptions = RunOptions() }
         start(servers: servers, domains: domains, settings: settings) { [weak store] run in
-            guard let store else { return }
-            store.addRun(run)
-            DestinationChecker.shared.checkAfterTest(run, store: store, isQuiet: options.isQuiet)
-            onSaved?(run)
+            if let store, let run {
+                store.addRun(run)
+                DestinationChecker.shared.checkAfterTest(run, store: store, isQuiet: options.isQuiet)
+            }
+            onDone?(run)
         }
     }
 }

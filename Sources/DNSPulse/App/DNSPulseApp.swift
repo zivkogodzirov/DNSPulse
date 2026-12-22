@@ -4,6 +4,7 @@ import SwiftUI
 @main
 enum DNSPulseMain {
     static func main() {
+        allowManyConnections()
         if CommandLine.arguments.contains("--cli") {
             Task {
                 let status = await CommandLineRunner.run(CommandLine.arguments)
@@ -13,6 +14,17 @@ enum DNSPulseMain {
         } else {
             DNSPulseApp.main()
         }
+    }
+
+    /// An app started from the Finder may have only 256 files open at once, and every connection counts as one. A test
+    /// of many servers with many lookups at once needs more, or lookups fail that never left the Mac.
+    private static func allowManyConnections() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        let wanted = min(rlim_t(OPEN_MAX), limit.rlim_max)
+        guard limit.rlim_cur < wanted else { return }
+        limit.rlim_cur = wanted
+        setrlimit(RLIMIT_NOFILE, &limit)
     }
 }
 
@@ -25,6 +37,11 @@ struct DNSPulseApp: App {
     @State private var engine = BenchmarkEngine()
     @State private var networks = NetworkStore()
     @State private var scheduler = Scheduler()
+
+    init() {
+        // Reads the Mac's DNS before the first page that shows it.
+        _ = CurrentDNSMonitor.shared
+    }
 
     var body: some Scene {
         Window("DNS Pulse", id: "main") {
@@ -65,8 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         BrowserHistory.removeLeftoverCopies()
     }
 
-    /// A history scan still running when the app quits never gets to delete its copy.
     func applicationWillTerminate(_ notification: Notification) {
+        SavedFile.saveAllNow()
+        // A history scan still running when the app quits never gets to delete its copy.
         BrowserHistory.removeLeftoverCopies()
     }
 

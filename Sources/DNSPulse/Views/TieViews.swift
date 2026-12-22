@@ -25,18 +25,21 @@ struct RetestButton: View {
 
     var body: some View {
         let ids = serverIDs
-        Button {
-            engine.start(store: store, overrides: run.retestOverrides, onlyServers: ids)
-            navigator?.show(.benchmark)
-        } label: {
-            Label("\(title) \(ids.count)", systemImage: "arrow.clockwise")
+        // An old test's servers may have been removed from the list since.
+        if ids.count > 1 {
+            Button {
+                engine.start(store: store, overrides: run.retestOverrides, onlyServers: ids)
+                navigator?.show(.benchmark)
+            } label: {
+                Label("\(title) \(ids.count)", systemImage: "arrow.clockwise")
+            }
+            .disabled(engine.isRunning)
+            .help(help(serverCount: ids.count))
         }
-        .disabled(engine.isRunning || ids.count < 2)
-        .help(help(serverCount: ids.count))
     }
 
     private func help(serverCount: Int) -> String {
-        let servers = serverCount == 1 ? "this server" : "these \(serverCount) servers"
+        let servers = "these \(serverCount) servers"
         let websites = run.domains.count == 1 ? "website" : "\(run.domains.count) websites"
         return "Tests only \(servers) again with \(run.retestRounds) rounds, using this test's \(websites) and settings, so a real difference can show. Your own settings stay as they are."
     }

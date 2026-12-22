@@ -21,11 +21,6 @@ struct BenchmarkConfig: Sendable {
     }
 }
 
-struct BenchmarkJob: Sendable {
-    let round: Int
-    let domain: String
-}
-
 struct BenchmarkSample: Sendable {
     let serverID: UUID
     let round: Int
@@ -42,10 +37,21 @@ enum BenchmarkCore {
     /// Neutral name used to open sockets / TLS sessions before timing starts.
     static let warmUpName = "example.com"
 
-    static func makeJobs(domains: [String], config: BenchmarkConfig) -> [BenchmarkJob] {
+    /// One turn per website and round, on every server at the same moment.
+    static func makeTurns(domains: [String], targets: [ProbeTarget], config: BenchmarkConfig) -> [BenchmarkTurn] {
         (1...config.rounds).flatMap { round in
-            (config.shuffle ? domains.shuffled() : domains).map { BenchmarkJob(round: round, domain: $0) }
+            (config.shuffle ? domains.shuffled() : domains).map { domain in
+                BenchmarkTurn(round: round, lookups: targets.map { BenchmarkTurn.Lookup(target: $0, domain: domain) })
+            }
         }
+    }
+
+    /// Cached mode measures answers the servers already have, so each website is looked up once before the timing starts.
+    static func makePrimingTurns(domains: [String], targets: [ProbeTarget], config: BenchmarkConfig) -> [BenchmarkTurn] {
+        guard config.mode == .cached else { return [] }
+        var once = config
+        once.rounds = 1
+        return makeTurns(domains: domains, targets: targets, config: once)
     }
 
     static func queryName(for domain: String, mode: TestMode) -> String {
@@ -55,34 +61,25 @@ enum BenchmarkCore {
         return "\(label).\(domain)"
     }
 
-    /// Looks up one website on every server at the same moment, so every server sees the same network conditions.
     /// Answers to real website names carry the addresses the destination check connects to. Uncached mode's made-up
     /// names don't point anywhere real.
     static func keepsAddresses(_ config: BenchmarkConfig) -> Bool {
         config.mode != .uncached && config.recordType.carriesAddresses
     }
 
-    /// Waits for the job's turn when the test spaces websites out (see `LookupPacer`), then looks it up.
-    static func perform(_ job: BenchmarkJob, targets: [ProbeTarget], config: BenchmarkConfig, pacer: LookupPacer?) async -> [BenchmarkSample] {
-        await pacer?.waitTurn()
-        guard !Task.isCancelled else { return [] }
-        return await withTaskGroup(of: BenchmarkSample.self) { group in
-            for target in targets {
-                group.addTask {
-                    let name = queryName(for: job.domain, mode: config.mode)
-                    let (result, addresses) = keepsAddresses(config)
-                        ? await DNSProber.probeKeepingAddresses(target, name: name, type: config.recordType, timeout: config.timeout)
-                        : (await DNSProber.probe(target, name: name, type: config.recordType, timeout: config.timeout), [])
-                    let leftOut = await isLeftOut(result, for: job.domain, on: target, config: config)
-                    return BenchmarkSample(serverID: target.serverID, round: job.round, domain: job.domain, result: result,
-                                           isLeftOut: leftOut, addresses: addresses)
-                }
-            }
-            var collected: [BenchmarkSample] = []
-            collected.reserveCapacity(targets.count)
-            for await sample in group { collected.append(sample) }
-            return collected
-        }
+    /// Looks up one website on one server. Also returns when the answer came, or when waiting for it ended.
+    static func perform(_ lookup: BenchmarkTurn.Lookup, round: Int, config: BenchmarkConfig) async -> (sample: BenchmarkSample, time: UInt64) {
+        let target = lookup.target
+        let name = queryName(for: lookup.domain, mode: config.mode)
+        var (result, addresses) = keepsAddresses(config)
+            ? await DNSProber.probeKeepingAddresses(target, name: name, type: config.recordType, timeout: config.timeout)
+            : (await DNSProber.probe(target, name: name, type: config.recordType, timeout: config.timeout), [])
+        let time = DispatchTime.now().uptimeNanoseconds
+        // Cut off when the network came back and `LookupRunner` opened new connections, not by stopping the test.
+        if result.status == .cancelled, !Task.isCancelled { result = .failure(.networkError, "The network connection was lost") }
+        let leftOut = await isLeftOut(result, for: lookup.domain, on: target, config: config)
+        return (BenchmarkSample(serverID: target.serverID, round: round, domain: lookup.domain, result: result,
+                                isLeftOut: leftOut, addresses: addresses), time)
     }
 
     /// Uncached mode's made-up names aren't real websites, and some servers refuse them under a few websites (Cloudflare
@@ -94,57 +91,42 @@ enum BenchmarkCore {
         return real.status == .ok
     }
 
-    /// Untimed queries before the real test, as many at once as the test sends, so every connection an encrypted
-    /// server will need is already open. In cached mode every website is primed on every server.
-    static func warmUp(targets: [ProbeTarget], domains: [String], config: BenchmarkConfig) async {
-        let names = config.mode == .cached ? domains : Array(repeating: warmUpName, count: config.parallelism)
-        // Priming websites in cached mode is spaced out like the test, so a dropped burst doesn't leave some unprimed.
-        // The other warm-up has to go at once: it opens as many connections to each encrypted server as the test uses.
-        let pacer = config.mode == .cached ? LookupPacer(delayMs: config.delayMs) : nil
-        var index = 0
-        while index < names.count, !Task.isCancelled {
-            let chunk = names[index..<min(index + config.parallelism, names.count)]
-            index += chunk.count
-            await withTaskGroup(of: Void.self) { group in
-                for name in chunk {
-                    await pacer?.waitTurn()
-                    for target in targets {
-                        group.addTask {
-                            _ = await DNSProber.probe(target, name: name, type: config.recordType, timeout: config.timeout)
-                        }
+    /// Opens the connections the test needs, with as many untimed lookups at once as the test sends. Returns the servers
+    /// that didn't answer any of them, not even on a second try, with what went wrong. Testing those would only fill the
+    /// results with failures and slow the test down.
+    static func connect(to targets: [ProbeTarget], config: BenchmarkConfig) async -> [UUID: String] {
+        await withTaskGroup(of: (UUID, String?).self) { group in
+            for target in targets {
+                group.addTask {
+                    var problem: String?
+                    for _ in 1...2 {
+                        let results = await warmUp(target, config: config)
+                        guard !results.contains(where: \.isAnswer), !Task.isCancelled else { return (target.serverID, nil) }
+                        problem = results.lazy.compactMap(\.detail).first ?? "No answer, so it wasn't tested"
                     }
+                    return (target.serverID, problem)
                 }
             }
+            var silent: [UUID: String] = [:]
+            for await (id, problem) in group { silent[id] = problem }
+            return silent
         }
     }
-}
 
-/// Starts each website's lookups at least the test's pause apart, counted across every website in flight. Each website
-/// goes to every server at once, so several websites starting together send a burst that some routers and ISPs drop
-/// part of; on such networks the lost lookups show up as timeouts that a retest then answers.
-actor LookupPacer {
-    private let interval: UInt64
-    private var nextStart: UInt64 = 0
-
-    /// Nil when there's no pause, so nothing waits.
-    init?(delayMs: Int) {
-        guard delayMs > 0 else { return nil }
-        interval = UInt64(delayMs) * 1_000_000
-    }
-
-    /// Returns at this caller's turn. The turn is taken before waiting, so callers keep their order and spacing.
-    func waitTurn() async {
-        let now = DispatchTime.now().uptimeNanoseconds
-        let start = max(now, nextStart)
-        nextStart = start + interval
-        if start > now { try? await Task.sleep(nanoseconds: start - now) }
+    private static func warmUp(_ target: ProbeTarget, config: BenchmarkConfig) async -> [ProbeResult] {
+        await withTaskGroup(of: ProbeResult.self) { group in
+            for _ in 0..<config.parallelism {
+                group.addTask { await DNSProber.probe(target, name: warmUpName, type: config.recordType, timeout: config.timeout) }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
     }
 }
 
 @MainActor
 final class BenchmarkEngine: ObservableObject {
     enum Phase: Equatable {
-        case idle, preparing, warmingUp, running, stopping, finished, cancelled
+        case idle, preparing, warmingUp, running, waitingForNetwork, stopping, finished, cancelled
     }
 
     enum InterceptionState: Equatable {
@@ -153,11 +135,15 @@ final class BenchmarkEngine: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var interception: InterceptionState = .unknown
+    /// The test you started last, once it has results. An automatic check never takes its place.
     @Published private(set) var run: BenchmarkRun?
     /// How far the test has got, published on its own (see `BenchmarkProgress`).
     let progress = BenchmarkProgress()
     /// The latest run is a retest of failed lookups (see `retestFailures`), not a new test.
     @Published private(set) var isRetest = false
+    /// What started the automatic check that is running, if one is.
+    @Published private(set) var trigger: RunTrigger?
+    private(set) var rounds = 1
     @Published private(set) var startedAt: Date?
     @Published private(set) var finishedAt: Date?
     @Published var notice: String?
@@ -171,7 +157,7 @@ final class BenchmarkEngine: ObservableObject {
     /// Set while the page showing the live results is being scrolled. Those results then stay as they are, so
     /// scrolling stays smooth, and catch up as soon as it stops.
     var holdsResults = false {
-        didSet { if oldValue, !holdsResults, isRunning, !isRetest { publishResults() } }
+        didSet { if oldValue, !holdsResults, isRunning { publishResults() } }
     }
 
     // Results accumulate here. Progress is published a few times a second; the results, which redraw the whole
@@ -181,12 +167,17 @@ final class BenchmarkEngine: ObservableObject {
     private var completedCount = 0
     private var latestDomain = ""
     private var latestRound = 0
+    private var retried: [BenchmarkSample] = []
+    /// What the interception check found, once it's done.
+    private var isIntercepted: Bool?
+    /// How long the network was silent during the test, in seconds.
+    private var timeOffline: TimeInterval = 0
     private var runTask: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
 
     var isRunning: Bool {
         switch phase {
-        case .preparing, .warmingUp, .running, .stopping: true
+        case .preparing, .warmingUp, .running, .waitingForNetwork, .stopping: true
         default: false
         }
     }
@@ -196,7 +187,21 @@ final class BenchmarkEngine: ObservableObject {
         return (finishedAt ?? Date()).timeIntervalSince(startedAt)
     }
 
-    func start(servers: [DNSServer], domains: [String], settings: AppSettings, onFinish: @escaping (BenchmarkRun) -> Void) {
+    /// The results on the page are those of the running test, so they still change.
+    var isLive: Bool { isRunning && !isRetest && trigger == nil && run != nil }
+
+    /// The test to show: the last one you started, in its saved copy once it's done, as later changes (such as its
+    /// connection check) are saved there. Without one, or once that copy is deleted: your newest saved test, or the
+    /// newest check when there's no other.
+    func shownRun(in history: [BenchmarkRun]) -> BenchmarkRun? {
+        if isLive { return run }
+        let last = run.flatMap { run in history.first { $0.id == run.id } }
+        return last ?? history.first { $0.trigger == nil } ?? history.first
+    }
+
+    /// `onFinish` gets the test, or nil when no server answered. It isn't called when the test is stopped before it
+    /// measured anything.
+    func start(servers: [DNSServer], domains: [String], settings: AppSettings, onFinish: @escaping (BenchmarkRun?) -> Void) {
         guard !isRunning else { return }
         guard !servers.isEmpty else {
             notice = "Turn on at least one DNS server to start a test."
@@ -209,11 +214,14 @@ final class BenchmarkEngine: ObservableObject {
 
         isRetest = false
         DestinationChecker.shared.stopAll()
-        prepareToRun()
         activeOptions = pendingOptions
         activeOptions.network = networkProvider?()
+        trigger = activeOptions.trigger
+        if trigger == nil { run = nil }
+        prepareToRun()
 
         let config = BenchmarkConfig(settings: settings)
+        rounds = config.rounds
         let timeoutMs = settings.timeoutMs
         let playSound = settings.playSound
         runTask = Task { [weak self] in
@@ -222,12 +230,13 @@ final class BenchmarkEngine: ObservableObject {
     }
 
     /// Tries a test's failed lookups again with the test's own settings, in case they were a passing problem such as
-    /// a Wi-Fi dropout. Answers replace the failures in that test, so its score and ranking update. The results
-    /// on screen stay as they are until it finishes, so the page doesn't move under whoever pressed the button.
+    /// a Wi-Fi dropout. Answers then replace the failures in that test (see `BenchmarkRun.apply(retest:)`), so its score
+    /// and ranking update. The results on screen stay as they are until it finishes, so the page doesn't move under
+    /// whoever pressed the button.
     func retestFailures(of run: BenchmarkRun, store: AppStore) {
         guard !isRunning else { return }
         let plan = RetestPlan(run: run, servers: store.servers)
-        guard plan.lookups > 0 else { return }
+        guard plan.failedLookups > 0 else { return }
 
         var settings = store.settings
         settings.timeoutMs = run.timeoutMs
@@ -238,8 +247,9 @@ final class BenchmarkEngine: ObservableObject {
 
         isRetest = true
         DestinationChecker.shared.stopAll()
-        prepareToRun()
         activeOptions = RunOptions()
+        trigger = nil
+        prepareToRun()
         runTask = Task { [weak self, weak store] in
             await self?.executeRetest(plan, of: run, config: config, playSound: playSound) { store?.updateRun($0) }
         }
@@ -268,144 +278,162 @@ final class BenchmarkEngine: ObservableObject {
     }
 
     private func prepareToRun() {
-        notice = nil
+        // An automatic check leaves the page as it is.
+        if trigger == nil { notice = nil }
         holdsResults = false
         phase = .preparing
         working = nil
         completedCount = 0
         latestDomain = ""
         latestRound = 0
+        retried = []
+        isIntercepted = nil
+        timeOffline = 0
         progress.reset()
         startedAt = Date()
         finishedAt = nil
     }
 
-    private func execute(servers: [DNSServer], domains: [String], config: BenchmarkConfig, timeoutMs: Int, playSound: Bool, onFinish: @escaping (BenchmarkRun) -> Void) async {
+    private func execute(servers: [DNSServer], domains: [String], config: BenchmarkConfig, timeoutMs: Int, playSound: Bool, onFinish: @escaping (BenchmarkRun?) -> Void) async {
         DoHClient.shared.reset()
         DoTClient.shared.reset()
-        let usesUDP = servers.contains { $0.proto == .udp }
-        async let intercepted = usesUDP ? InterceptionCheck.run() : false
-        let prepared = await Task.detached(priority: .userInitiated) {
-            servers.map { ($0, DNSProber.prepare($0)) }
-        }.value
+        // Takes a few seconds on a network that doesn't intercept DNS, so it goes on while the test runs.
+        async let interceptionKnown: Void = servers.contains { $0.proto == .udp } ? findInterception() : ()
+        let prepared = await DNSProber.prepare(servers)
+        let usable = prepared.compactMap { try? $0.outcome.get() }
+        advance(to: .warmingUp)
+        let silent = await BenchmarkCore.connect(to: usable, config: config)
+        let targets = usable.filter { silent[$0.serverID] == nil }
 
         var run = BenchmarkRun(rounds: config.rounds, mode: config.mode, recordType: config.recordType, timeoutMs: timeoutMs, domains: domains)
         activeOptions.tag(&run)
-        if usesUDP {
-            let detected = await intercepted
-            run.interceptionDetected = detected
-            interception = detected ? .intercepted : .clean
-        }
-        var targets: [ProbeTarget] = []
+        run.interceptionDetected = isIntercepted
         for (server, outcome) in prepared {
+            let result: ServerResult
             switch outcome {
             case .success(let target):
-                let shown = server.isSystem ? target.resolvedAddress : server.displayAddress
-                run.add(ServerResult(server: server, address: shown, timeoutMs: timeoutMs))
-                targets.append(target)
+                result = ServerResult(server: server, address: server.isSystem ? target.resolvedAddress : server.displayAddress,
+                                      timeoutMs: timeoutMs, problem: silent[server.id])
             case .failure(let error):
-                var result = ServerResult(server: server, address: server.isSystem ? "Not detected" : server.displayAddress, timeoutMs: timeoutMs)
-                result.lastError = error.localizedDescription
-                run.add(result)
+                result = ServerResult(server: server, address: server.isSystem ? "Not detected" : server.displayAddress,
+                                      timeoutMs: timeoutMs, problem: error.localizedDescription)
             }
+            run.add(result)
         }
         resultIndex = Dictionary(run.results.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-
-        let jobs = BenchmarkCore.makeJobs(domains: domains, config: config)
-        progress.totalLookups = jobs.count * targets.count
         working = run
-        publish()
 
-        guard !targets.isEmpty else {
-            notice = "None of the selected servers could be used. Check their addresses."
-            finalize(cancelled: true, playSound: false, onFinish: onFinish)
-            return
+        var isOnline = !targets.isEmpty
+        if isOnline {
+            let turns = BenchmarkCore.makeTurns(domains: domains, targets: targets, config: config)
+            progress.totalLookups = turns.count * targets.count
+            isOnline = await perform(BenchmarkCore.makePrimingTurns(domains: domains, targets: targets, config: config), config: config, counts: false)
+            if isOnline { isOnline = await perform(turns, config: config) }
+            if isOnline { await interceptionKnown }
+        } else if !Task.isCancelled, trigger == nil {
+            notice = usable.isEmpty
+                ? "None of the selected servers could be used. Check their addresses."
+                : "No DNS server answered. Check your network, then start the test again."
         }
-
-        phase = .warmingUp
-        await BenchmarkCore.warmUp(targets: targets, domains: domains, config: config)
-
-        if !Task.isCancelled {
-            await runLookups(jobs.map { ($0, targets) }, config: config)
-        }
-        finalize(cancelled: Task.isCancelled, playSound: playSound, onFinish: onFinish)
+        finalize(cancelled: Task.isCancelled || !isOnline, playSound: playSound, onFinish: onFinish)
     }
 
     private func executeRetest(_ plan: RetestPlan, of original: BenchmarkRun, config: BenchmarkConfig, playSound: Bool, onFinish: @escaping (BenchmarkRun) -> Void) async {
         DoHClient.shared.reset()
         DoTClient.shared.reset()
-        let servers = plan.servers
-        let prepared = await Task.detached(priority: .userInitiated) {
-            servers.compactMap { try? DNSProber.prepare($0).get() }
-        }.value
-        let targets = Dictionary(prepared.map { ($0.serverID, $0) }, uniquingKeysWith: { first, _ in first })
-        let jobs = plan.jobs.compactMap { job -> (job: BenchmarkJob, targets: [ProbeTarget])? in
-            let asked = job.serverIDs.compactMap { targets[$0] }
-            return asked.isEmpty ? nil : (BenchmarkJob(round: job.pass, domain: job.domain), asked)
-        }
+        working = original
+        let usable = await DNSProber.prepare(plan.servers).compactMap { try? $0.outcome.get() }
+        advance(to: .warmingUp)
+        // A server that doesn't answer at all now can't answer its failed lookups either, so they stay.
+        let silent = await BenchmarkCore.connect(to: usable, config: config)
+        let targets = usable.filter { silent[$0.serverID] == nil }
 
-        var run = original
-        run.beginRetest()
-        resultIndex = Dictionary(run.results.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        progress.totalLookups = jobs.reduce(0) { $0 + $1.targets.count }
-        working = run
-        publishProgress()
-
-        phase = .warmingUp
-        await BenchmarkCore.warmUp(targets: Array(targets.values), domains: Array(Set(jobs.map(\.job.domain))), config: config)
-        if !Task.isCancelled {
-            await runLookups(jobs, config: config)
+        var isOnline = !targets.isEmpty
+        if isOnline {
+            let turns = plan.turns(on: targets)
+            progress.totalLookups = turns.reduce(0) { $0 + $1.lookups.count }
+            if config.mode == .cached { isOnline = await perform(plan.turns(on: targets, isOnce: true), config: config, counts: false) }
+            if isOnline { isOnline = await perform(turns, config: config) }
+        } else if !Task.isCancelled {
+            notice = "The servers with failed lookups don't answer right now, so nothing was changed."
         }
-        // Stopped before anything was retried: the test stays as it was.
-        if working?.retest?.tried == 0 { working = original }
-        finalize(cancelled: Task.isCancelled, playSound: playSound, onFinish: onFinish)
+        // Only a whole retest can tell a passing problem from a server that goes on losing lookups.
+        let isDone = isOnline && !Task.isCancelled
+        if isDone { working?.apply(retest: retried) }
+        finalize(cancelled: !isDone, playSound: playSound) { run in
+            if isDone, let run { onFinish(run) }
+        }
     }
 
-    /// Runs the jobs, `config.parallelism` at a time, recording what comes back.
-    private func runLookups(_ jobs: [(job: BenchmarkJob, targets: [ProbeTarget])], config: BenchmarkConfig) async {
-        phase = .running
-        progress.runningSince = Date()
-        startTicker()
-        let pacer = LookupPacer(delayMs: config.delayMs)
-        await withTaskGroup(of: [BenchmarkSample].self) { group in
-            var pending = jobs.makeIterator()
-            for _ in 0..<config.parallelism {
-                guard let next = pending.next() else { break }
-                group.addTask { await BenchmarkCore.perform(next.job, targets: next.targets, config: config, pacer: pacer) }
-            }
-            for await samples in group {
-                record(samples)
-                if Task.isCancelled {
-                    group.cancelAll()
-                    continue
-                }
-                if let next = pending.next() {
-                    group.addTask { await BenchmarkCore.perform(next.job, targets: next.targets, config: config, pacer: pacer) }
-                }
+    private func findInterception() async {
+        let found = await InterceptionCheck.run()
+        guard !Task.isCancelled else { return }
+        isIntercepted = found
+        working?.interceptionDetected = found
+        interception = found ? .intercepted : .clean
+    }
+
+    /// Stop has the last word: a test that is stopping doesn't go on to another phase.
+    private func advance(to next: Phase) {
+        if !Task.isCancelled { phase = next }
+    }
+
+    /// Runs the turns, recording what comes back if they count. Returns false when the network went away and didn't come
+    /// back.
+    private func perform(_ turns: [BenchmarkTurn], config: BenchmarkConfig, counts: Bool = true) async -> Bool {
+        let active: Phase = counts ? .running : .warmingUp
+        advance(to: active)
+        if counts {
+            progress.runningSince = Date()
+            startTicker()
+        }
+        for await event in LookupRunner.run(turns, config: config, isPlainIntercepted: working?.interceptionDetected == true) {
+            switch event {
+            case .finished(let samples):
+                if counts { record(samples) }
+            case .waiting:
+                advance(to: .waitingForNetwork)
+            case .resumed(let offline):
+                advance(to: active)
+                timeOffline += offline
+            case .gaveUp:
+                if trigger == nil { notice = "The test stopped because your connection was gone for a minute. Check your network, then start it again." }
+                return false
             }
         }
+        return true
     }
 
     private func record(_ samples: [BenchmarkSample]) {
-        for sample in samples where sample.result.status != .cancelled {
-            guard let index = resultIndex[sample.serverID] else { continue }
-            if isRetest {
-                working?.recordRetest(sample, at: index)
-            } else {
+        if isRetest {
+            retried += samples
+        } else {
+            for sample in samples {
+                guard let index = resultIndex[sample.serverID] else { continue }
                 working?.record(sample, at: index)
             }
-            completedCount += 1
         }
+        completedCount += samples.count
         if let latest = samples.first {
             latestDomain = latest.domain
             latestRound = latest.round
         }
+        // The first results take the place of the previous test's on the page.
+        if run == nil { publishResults() }
     }
 
-    private func finalize(cancelled: Bool, playSound: Bool, onFinish: (BenchmarkRun) -> Void) {
+    private func finalize(cancelled: Bool, playSound: Bool, onFinish: (BenchmarkRun?) -> Void) {
         stopTicker()
-        guard var finished = working else {
+        publishProgress()
+        finishedAt = Date()
+        // Stopped before anything was measured: the page goes back to the results from before.
+        guard var finished = working, finished.totalLookups > 0 else {
+            if !cancelled, trigger == nil, let working, working.leftOutLookups > 0 {
+                notice = "There was nothing to measure. Uncached mode looks up made-up names, and the servers refused those for every website in this test. Add other websites or pick another test mode."
+            }
             phase = .idle
+            trigger = nil
+            if !Task.isCancelled { onFinish(nil) }
             return
         }
         if !isRetest {
@@ -413,22 +441,25 @@ final class BenchmarkEngine: ObservableObject {
             finished.duration = Date().timeIntervalSince(startedAt ?? Date())
         }
         working = finished
-        finishedAt = Date()
-        publish()
-        phase = cancelled ? .cancelled : .finished
-        if finished.totalLookups > 0 { onFinish(finished) }
+        if trigger == nil {
+            run = finished
+            phase = cancelled ? .cancelled : .finished
+            if !cancelled, timeOffline >= 1 {
+                notice = "Your connection was gone for about \(Format.duration(timeOffline)) during this test. DNS Pulse waited, then repeated the lookups that were lost."
+            }
+        } else {
+            phase = .idle
+            trigger = nil
+        }
+        onFinish(finished)
         if !cancelled, !activeOptions.isQuiet {
             if playSound { NSSound(named: "Glass")?.play() }
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
         }
     }
 
-    private func publish() {
-        publishResults()
-        publishProgress()
-    }
-
     private func publishResults() {
+        guard trigger == nil, !isRetest, let working, working.totalLookups > 0 else { return }
         run = working
     }
 
@@ -445,7 +476,7 @@ final class BenchmarkEngine: ObservableObject {
                 tick += 1
                 guard let self else { return }
                 self.publishProgress()
-                if tick % 4 == 0, !self.holdsResults, !self.isRetest { self.publishResults() }
+                if tick % 4 == 0, !self.holdsResults { self.publishResults() }
             }
         }
     }
@@ -461,7 +492,7 @@ extension BenchmarkEngine {
     func start(store: AppStore, onlyServers: Set<UUID>? = nil) {
         let servers = onlyServers.map { ids in store.servers.filter { ids.contains($0.id) } } ?? store.enabledServers
         start(servers: servers, domains: store.testDomains, settings: store.settings) { [weak store] run in
-            guard let store else { return }
+            guard let store, let run else { return }
             store.addRun(run)
             DestinationChecker.shared.checkAfterTest(run, store: store, isQuiet: false)
         }

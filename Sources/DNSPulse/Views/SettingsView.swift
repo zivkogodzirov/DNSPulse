@@ -270,6 +270,8 @@ private struct TestingSettings: View {
 private struct DataSettings: View {
     @EnvironmentObject private var store: AppStore
     @State private var confirm: Confirm?
+    /// The limit waiting for a yes, as it would delete saved tests.
+    @State private var lowerLimit = 0
 
     private var savedSummary: String {
         let checks = store.history.filter { $0.trigger != nil }.count
@@ -279,14 +281,14 @@ private struct DataSettings: View {
     }
 
     enum Confirm: String, Identifiable {
-        case history, servers, websites, everything
+        case limit, history, servers, websites, everything
         var id: String { rawValue }
     }
 
     var body: some View {
         Form {
             Section {
-                Stepper(value: $store.settings.historyLimit, in: 5...500, step: 5) {
+                Stepper(value: historyLimit, in: 5...AppSettings.maxHistoryLimit, step: 5) {
                     LabeledContent("Keep the last", value: "\(store.settings.historyLimit) tests")
                 }
                 LabeledContent("Saved now", value: savedSummary)
@@ -311,15 +313,15 @@ private struct DataSettings: View {
 
             Section("Storage") {
                 LabeledContent("Folder") {
-                    Text(AppStore.folder.path(percentEncoded: false))
+                    Text(SavedFile.folder.path(percentEncoded: false))
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                         .lineLimit(2)
                 }
                 HStack {
                     Button("Show in Finder") {
-                        try? FileManager.default.createDirectory(at: AppStore.folder, withIntermediateDirectories: true)
-                        NSWorkspace.shared.activateFileViewerSelecting([AppStore.folder])
+                        try? FileManager.default.createDirectory(at: SavedFile.folder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.activateFileViewerSelecting([SavedFile.folder])
                     }
                     Spacer()
                     Button("Reset Everything…", role: .destructive) { confirm = .everything }
@@ -341,18 +343,35 @@ private struct DataSettings: View {
         }
     }
 
+    /// Asks before a lower limit deletes saved tests.
+    private var historyLimit: Binding<Int> {
+        Binding {
+            store.settings.historyLimit
+        } set: { limit in
+            if store.testsOver(limit: limit) > 0 {
+                lowerLimit = limit
+                confirm = .limit
+            } else {
+                store.setHistoryLimit(limit)
+            }
+        }
+    }
+
     private var title: String {
+        let over = store.testsOver(limit: lowerLimit)
         switch confirm {
-        case .history: "Delete all saved tests?"
-        case .servers: "Restore the default DNS servers?"
-        case .websites: "Restore the default top 100 websites?"
-        case .everything: "Reset all settings, lists and history?"
-        case nil: ""
+        case .limit: return "Keep only the last \(lowerLimit) tests, and delete the \(over == 1 ? "oldest one" : "\(over) oldest")?"
+        case .history: return "Delete all saved tests?"
+        case .servers: return "Restore the default DNS servers?"
+        case .websites: return "Restore the default top 100 websites?"
+        case .everything: return "Reset all settings, lists and history?"
+        case nil: return ""
         }
     }
 
     private func buttonTitle(_ item: Confirm) -> String {
         switch item {
+        case .limit: "Delete \(store.testsOver(limit: lowerLimit)) Test\(store.testsOver(limit: lowerLimit) == 1 ? "" : "s")"
         case .history: "Delete All"
         case .servers, .websites: "Restore Defaults"
         case .everything: "Reset Everything"
@@ -361,6 +380,8 @@ private struct DataSettings: View {
 
     private func perform(_ item: Confirm) {
         switch item {
+        case .limit:
+            store.setHistoryLimit(lowerLimit)
         case .history:
             store.history.removeAll()
         case .servers:

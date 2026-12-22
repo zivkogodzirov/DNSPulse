@@ -6,11 +6,12 @@ struct ScheduleSettings: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var engine: BenchmarkEngine
     @EnvironmentObject private var scheduler: Scheduler
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
     @State private var permission: Notifier.Permission?
 
     var body: some View {
         let schedule = store.settings.schedule
-        let isChecking = engine.isRunning && engine.run?.trigger != nil
+        let isChecking = engine.isRunning && engine.trigger != nil
 
         Form {
             Section {
@@ -112,8 +113,9 @@ struct ScheduleSettings: View {
         if schedule == .off {
             hint("Alerts come from scheduled checks. Choose a schedule above to get them.", icon: "info.circle.fill", color: .secondary)
         }
-        if !store.enabledServers.contains(where: \.isSystem) {
-            hint("Alerts watch the Current System DNS server. Switch it on in DNS Servers.", icon: "exclamationmark.triangle.fill", color: .orange)
+        if !store.enabledServers.contains(where: dns.current.uses) {
+            let watched = dns.current.encrypted.map { "the DNS your Mac uses, \($0.host). Add it or switch it on" } ?? "the Current System DNS server. Switch it on"
+            hint("Alerts watch \(watched) in DNS Servers.", icon: "exclamationmark.triangle.fill", color: .orange)
         }
     }
 

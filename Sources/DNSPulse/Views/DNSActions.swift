@@ -104,6 +104,7 @@ final class DNSActionCenter: ObservableObject {
         guard !isWorking else { return }
         wasCancelled = false
         phase = .waitingForPassword
+        defer { Task { await CurrentDNSMonitor.shared.refresh() } }
         // Let the sheet draw its progress state; the password prompt then holds the main thread until answered.
         try? await Task.sleep(nanoseconds: 150_000_000)
         let outcome = DNSSwitcher.apply(plan.servers, to: service.name)
@@ -129,6 +130,7 @@ final class DNSActionCenter: ObservableObject {
     func restore(_ plan: RestorePlan) async {
         guard !isWorking else { return }
         phase = .waitingForPassword
+        defer { Task { await CurrentDNSMonitor.shared.refresh() } }
         try? await Task.sleep(nanoseconds: 150_000_000)
         let outcome = DNSSwitcher.apply(plan.servers, to: plan.service)
         switch outcome {
@@ -172,6 +174,10 @@ final class DNSActionCenter: ObservableObject {
                 let reason = probe.status == .timeout ? "got no answer" : "failed (\(probe.detail ?? "error"))"
                 lines.append("A test lookup through \(address) \(reason). If websites stop loading, use Restore Previous DNS.")
             }
+        }
+        if let encrypted = CurrentDNSMonitor.shared.current.encrypted {
+            lines.append("Your Mac still uses its encrypted DNS, “\(encrypted.name)”, which goes before this setting. Remove that in System Settings to use \(plan.main.name).")
+            return Message(title: "\(plan.main.name) is set, but not in use yet", text: lines.joined(separator: "\n\n"))
         }
         if plan.interceptionDetected {
             lines.append("Your network intercepts plain DNS, so your router or ISP may still be answering instead.")
@@ -230,6 +236,7 @@ private struct UseDNSSheet: View {
     let plan: DNSActionCenter.SwitchPlan
     @ObservedObject var center: DNSActionCenter
 
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accent) private var accent
     @State private var service: DNSSwitcher.Service?
@@ -337,6 +344,10 @@ private struct UseDNSSheet: View {
     @ViewBuilder
     private func notes(_ service: DNSSwitcher.Service) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let encrypted = dns.current.encrypted {
+                NoteRow(icon: "lock.shield.fill", tint: .orange,
+                        text: "Your Mac uses encrypted DNS now: **\(encrypted.name)**. macOS uses that before the servers set here, so this change does nothing until you remove it in System Settings.")
+            }
             if plan.interceptionDetected {
                 NoteRow(icon: "exclamationmark.shield.fill", tint: .orange,
                         text: "Plain DNS is intercepted on this network. This change may have no effect until your router or ISP stops intercepting it.")

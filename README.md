@@ -24,7 +24,7 @@
 
 ## Download
 
-1. Download **DNS-Pulse-1.1.1.dmg** from the [latest release](https://github.com/zivkogodzirov/DNSPulse/releases/latest).
+1. Download **DNS-Pulse-1.1.2.dmg** from the [latest release](https://github.com/zivkogodzirov/DNSPulse/releases/latest).
 2. Open it and drag **DNS Pulse** into **Applications**.
 3. Open DNS Pulse from Applications.
 
@@ -81,7 +81,10 @@ xattr -dr com.apple.quarantine "/Applications/DNS Pulse.app"
   *no real difference*, plus how they did against each other across your saved tests.
 - **Website Times grid:** every website × every server, colour-coded on a log scale.
 - **Charts:** score, consistency range, per-round trend and reliability.
-- **Retest failed lookups** to rule out a passing Wi-Fi dropout, and **re-test the leaders** with more rounds.
+- **Short network drops don't count:** when your connection is gone for a moment, the test waits for it, then repeats
+  the lookups that were lost.
+- **Retest failed lookups** to rule out a passing problem (a server that keeps losing lookups keeps its failures), and
+  **re-test the leaders** with more rounds.
 - **Where each DNS sends you:** big websites run copies in many places, and the DNS answer picks which one you
   connect to. After a Real-world or Cached test, DNS Pulse can connect to the server each DNS pointed to for every
   website and show which DNS sends you to nearer ones: per server ("nearest server on 92 of 100 websites"), in the
@@ -111,6 +114,8 @@ xattr -dr com.apple.quarantine "/Applications/DNS Pulse.app"
 ### Network insight
 - **Interception detection:** a lookup sent to a reserved address where no server can exist. If it's answered,
   something on your network is answering all plain DNS itself.
+- **The DNS your Mac really uses,** including an encrypted DNS profile or a VPN's own DNS, which macOS puts before the
+  servers in Network settings. The advice compares with that one.
 - **Your real resolver by name:** the resolver your Mac ends up using, which can differ from the address in its settings.
 - **Diagnose** any server: which operator and city answered, and whether lookups are forwarded or intercepted.
 - **Networks and history:** every test is tagged with the network it ran on, so you can compare home and work.
@@ -131,14 +136,15 @@ xattr -dr com.apple.quarantine "/Applications/DNS Pulse.app"
 ## Privacy
 
 DNS Pulse has no accounts, analytics or tracking. Your tests, settings and history stay on your Mac in
-`~/Library/Application Support/DNS Pulse/`. The network traffic is DNS lookups: to the servers you test, to
+`~/Library/Application Support/DNS Pulse/`. It reads your Mac's network settings to see which DNS is in use, and only
+changes them when you ask it to. The network traffic is DNS lookups: to the servers you test, to
 `dnscheck.tools` to name your resolver, and to Google, Cloudflare and Akamai's "who am I" names when you diagnose a server.
 When you check where each DNS sends you, DNS Pulse also opens and closes a connection to each website server the
 answers pointed to, without sending a request.
 
 ## Build from source
 
-Requires macOS 14 or later and Xcode 15.3 or later (Swift 5.10).
+Requires macOS 14.5 or later and Xcode 16 or later.
 
 ```bash
 git clone https://github.com/zivkogodzirov/DNSPulse.git

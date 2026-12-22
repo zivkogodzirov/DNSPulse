@@ -14,14 +14,15 @@ extension BenchmarkRun {
     /// - Fastest response: a single best answer has no spread to test, so nothing is reported as tied.
     /// - Lookup + connection and server distance: compared website by website (see `connectionsTied`).
     ///
-    /// When the winner is the DNS the Mac already uses, the other row for that same server is left out.
+    /// With too few lookups to test anything, such as one per server, everyone is tied: such a test can't tell.
+    ///
+    /// Another row for the winning server itself is left out.
     func findTies(by metric: RankingMetric) -> [ServerResult] {
         let metric = usableMetric(metric)
         guard metric.hasNoiseTest else { return [] }
         let answered = ranked(by: metric).filter { $0.successes > 0 && $0.value(for: metric).isFinite }
-        guard let winner = answered.first, winner.successes >= 2 else { return [] }
-        let winnerIsCurrent = isCurrentDNS(winner)
-        let others = answered.dropFirst().filter { !(winnerIsCurrent && isCurrentDNS($0)) }
+        guard let winner = answered.first else { return [] }
+        let others = answered.dropFirst().filter { !$0.isSameServer(as: winner) }
         if metric.needsConnections {
             return others.filter { connectionsTied(winner, $0, by: metric) }
         }
@@ -103,7 +104,7 @@ private struct TieSample {
         case .score:
             return meansTied(other) && failuresTied(other)
         case .median, .p95:
-            guard let interval, let otherInterval = other.interval else { return false }
+            guard let interval, let otherInterval = other.interval else { return true }
             return interval.overlaps(otherInterval)
         case .minimum, .lookupAndConnection, .serverDistance:
             return false
@@ -111,7 +112,7 @@ private struct TieSample {
     }
 
     private func meansTied(_ other: TieSample) -> Bool {
-        guard let p = Statistics.welchPValue(stats, other.stats) else { return false }
+        guard let p = Statistics.welchPValue(stats, other.stats) else { return true }
         return p >= 0.05
     }
 

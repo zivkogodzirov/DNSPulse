@@ -96,7 +96,8 @@ struct Website: Identifiable, Codable, Hashable, Sendable {
 }
 
 enum DomainParser {
-    /// Turns user input such as "https://www.Example.com/path" into "www.example.com".
+    /// Turns user input such as "https://www.Example.com/path" into "www.example.com", and "müller.de" into
+    /// "xn--mller-kva.de", as DNS only has letters a to z.
     static func normalize(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         text = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>()[]"))
@@ -106,7 +107,16 @@ enum DomainParser {
         if let colon = text.firstIndex(of: ":") { text = String(text[..<colon]) }
         if text.hasPrefix("*.") { text.removeFirst(2) }
         while text.hasSuffix(".") { text.removeLast() }
+        if text.utf8.contains(where: { $0 > 127 }) {
+            text = URLComponents(string: "https://\(text)")?.encodedHost?.lowercased() ?? text
+        }
         return isValid(text) ? text : nil
+    }
+
+    /// A website's name as people write it: "müller.de" for "xn--mller-kva.de".
+    static func readable(_ domain: String) -> String {
+        guard domain.contains("xn--") else { return domain }
+        return URLComponents(string: "https://\(domain)")?.host ?? domain
     }
 
     static func isValid(_ domain: String) -> Bool {

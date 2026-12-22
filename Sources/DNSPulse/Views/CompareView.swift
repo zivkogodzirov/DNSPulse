@@ -13,7 +13,7 @@ struct CompareView: View {
 
     var body: some View {
         let servers = selection.servers(in: run, metric: metric)
-        let baseline = selection.baseline(among: servers, in: run)
+        let baseline = selection.baseline(among: servers, in: run, metric: metric)
         VStack(alignment: .leading, spacing: 16) {
             CompareControls(run: run, ranked: ranked, metric: metric, servers: servers, baseline: baseline, isLive: isLive)
 
@@ -78,20 +78,24 @@ private struct CompareControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Text("Comparing \(servers.count) of up to \(CompareSelection.limit)")
-                    .font(.callout.weight(.medium))
-                if servers.count >= 2 {
-                    Picker("Baseline", selection: baselineBinding) {
-                        ForEach(servers) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                    .fixedSize()
-                    .help("Every other server is compared with this one. Your current DNS is the baseline unless you pick another.")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    count
+                    baselinePicker.fixedSize()
+                    Spacer()
+                    buttons
                 }
-                Spacer()
-                addMenu
-                if !isLive, servers.count >= 2 {
-                    RetestButton(run: run, contenders: servers, limit: CompareSelection.limit, title: "Re-test These")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        count
+                        baselinePicker.fixedSize()
+                    }
+                    HStack(spacing: 10) { buttons }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    count
+                    baselinePicker
+                    HStack(spacing: 10) { buttons }
                 }
             }
             FlowLayout(spacing: 8) {
@@ -101,6 +105,29 @@ private struct CompareControls: View {
                     }
                 }
             }
+        }
+    }
+
+    private var count: some View {
+        Text("Comparing \(servers.count) of up to \(CompareSelection.limit)")
+            .font(.callout.weight(.medium))
+    }
+
+    @ViewBuilder
+    private var baselinePicker: some View {
+        if servers.count >= 2 {
+            Picker("Baseline", selection: baselineBinding) {
+                ForEach(servers) { Text($0.name).tag(Optional($0.id)) }
+            }
+            .help("Every other server is compared with this one. Your current DNS is the baseline unless you pick another.")
+        }
+    }
+
+    @ViewBuilder
+    private var buttons: some View {
+        addMenu
+        if !isLive, servers.count >= 2 {
+            RetestButton(run: run, contenders: servers, limit: CompareSelection.limit, title: "Re-test These")
         }
     }
 
@@ -164,42 +191,6 @@ private struct CompareChip: View {
     }
 }
 
-/// Lays its views out in rows, starting a new row when the next one doesn't fit.
-private struct FlowLayout: Layout {
-    var spacing: CGFloat = 8
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(width: proposal.width ?? .infinity, subviews).size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (subview, origin) in zip(subviews, arrange(width: bounds.width, subviews).origins) {
-            subview.place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
-        }
-    }
-
-    private func arrange(width: CGFloat, _ subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
-        var origins: [CGPoint] = []
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var widest: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            origins.append(CGPoint(x: x, y: y))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-            widest = max(widest, x - spacing)
-        }
-        return (CGSize(width: widest, height: y + rowHeight), origins)
-    }
-}
-
 // MARK: - Verdicts
 
 private struct VerdictCards: View {
@@ -237,19 +228,22 @@ private struct VerdictCard: View {
                 ProtocolBadge(proto: result.proto)
             }
             if let verdict {
-                Text(verdict.headline)
+                Text(verdict.headline(for: metric))
                     .font(.title2.weight(.bold))
                     .foregroundStyle(verdict.kind == .same ? .secondary : .primary)
                 Text("\(Format.ms(baseline.value(for: metric))) → \(Format.ms(result.value(for: metric))) \(metric.shortTitle)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                VerdictBadge(kind: verdict.kind)
+                VerdictBadge(kind: verdict.kind, metric: metric)
                 Text(explanation(verdict))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("No answers in this test").font(.callout).foregroundStyle(.secondary)
+                Text(missing)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if run.interceptionDetected == true, result.proto == .udp, !result.isSystem {
                 Label("Plain DNS is intercepted here, so this mostly measures your router or ISP.", systemImage: "exclamationmark.shield")
@@ -262,11 +256,19 @@ private struct VerdictCard: View {
         .card(padding: 14)
     }
 
+    /// Why there's nothing to compare.
+    private var missing: String {
+        if result.successes == 0 { return "No answers in this test" }
+        if baseline.successes == 0 { return "\(baseline.name) gave no answers to compare with" }
+        let unreached = result.value(for: metric).isFinite ? baseline : result
+        return "None of the servers \(unreached.name) sent you to could be reached, so there's no time to compare"
+    }
+
     private func explanation(_ verdict: ComparisonVerdict) -> String {
         let ms = Format.ms(abs(verdict.difference))
         switch verdict.kind {
-        case .faster: return "About \(ms) less per lookup."
-        case .slower: return "About \(ms) more per lookup."
+        case .faster: return "About \(ms) less per \(metric.unit)."
+        case .slower: return "About \(ms) more per \(metric.unit)."
         case .same: return verdict.isSmall ? "Less than 3% apart." : "Within measurement noise: more rounds could tell them apart."
         case .untested: return "A single fastest answer can't be tested for noise. Rank by another measure for a verdict."
         }
@@ -275,11 +277,12 @@ private struct VerdictCard: View {
 
 private struct VerdictBadge: View {
     let kind: ComparisonVerdict.Kind
+    let metric: RankingMetric
 
     var body: some View {
         let (text, icon, color): (String, String, Color) = switch kind {
-        case .faster: ("Clearly faster", "checkmark.circle.fill", .green)
-        case .slower: ("Clearly slower", "arrow.down.circle.fill", .orange)
+        case .faster: ("Clearly \(metric.comparatives.less)", "checkmark.circle.fill", .green)
+        case .slower: ("Clearly \(metric.comparatives.more)", "arrow.down.circle.fill", .orange)
         case .same: ("No real difference", "equal.circle.fill", .secondary)
         case .untested: ("Not tested for noise", "questionmark.circle.fill", .secondary)
         }
@@ -316,8 +319,8 @@ private struct CompareTable: View {
     private var measures: [Measure] {
         guard let destinations, destinations.isChecked else { return lookupMeasures }
         return lookupMeasures + [
-            Measure(title: "Server distance", help: "Median time to connect to the servers this DNS sent you to. Lower means nearer copies of the websites.",
-                    value: { destinations.summaries[$0.id]?.medianTime ?? .nan }),
+            Measure(title: "Server distance", help: "Average time to connect to the servers this DNS sent you to. Lower means nearer copies of the websites.",
+                    value: { $0.value(for: .serverDistance) }),
             Measure(title: "Sent farther on", help: "Websites where this DNS sent you to a clearly farther server than the nearest any DNS found.",
                     value: { destinations.summaries[$0.id].map { Double($0.farther) } ?? .nan }, unit: .websites),
         ]
@@ -337,22 +340,35 @@ private struct CompareTable: View {
 
     var body: some View {
         CompareCard(title: "Side by side", subtitle: "Best in each row is highlighted · percentages are against the baseline", icon: "tablecells") {
-            Grid(alignment: .trailing, horizontalSpacing: 18, verticalSpacing: 8) {
-                GridRow {
-                    Color.clear.frame(width: 1, height: 1).gridColumnAlignment(.leading)
-                    ForEach(servers) { server in
-                        VStack(alignment: .trailing, spacing: 3) {
-                            ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 22)
-                            Text(server.name).font(.caption.weight(.semibold)).lineLimit(2).multilineTextAlignment(.trailing)
-                            if server.id == baseline.id { TagLabel(text: "BASELINE", color: accent) }
-                        }
-                        .frame(minWidth: 96, maxWidth: 170, alignment: .trailing)
+            // The measures' names, and each server's narrowest column with its spacing.
+            let width = 100 + CGFloat(servers.count) * 114
+            ViewThatFits(in: .horizontal) {
+                table.frame(minWidth: width, idealWidth: width, maxWidth: .infinity, alignment: .leading)
+                ScrollView(.horizontal) { table.frame(width: width, alignment: .leading) }
+            }
+        }
+    }
+
+    private var table: some View {
+        Grid(alignment: .trailing, horizontalSpacing: 18, verticalSpacing: 8) {
+            GridRow {
+                Color.clear.frame(width: 1, height: 1).gridColumnAlignment(.leading)
+                ForEach(servers) { server in
+                    VStack(alignment: .trailing, spacing: 3) {
+                        ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 22)
+                        Text(server.name)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if server.id == baseline.id { TagLabel(text: "BASELINE", color: accent) }
                     }
+                    .frame(minWidth: 96, maxWidth: 170, alignment: .trailing)
                 }
-                Divider().gridCellUnsizedAxes(.horizontal)
-                ForEach(measures) { measure in
-                    row(measure)
-                }
+            }
+            Divider().gridCellUnsizedAxes(.horizontal)
+            ForEach(measures) { measure in
+                row(measure)
             }
         }
     }
@@ -361,8 +377,9 @@ private struct CompareTable: View {
     private func row(_ measure: Measure) -> some View {
         let values = servers.map { measure.value($0) }
         let finite = values.filter(\.isFinite)
+        let best = measure.higherIsBetter ? finite.max() : finite.min()
         // Nothing stands out when every server has the same value, such as all answering 100%.
-        let best = Set(finite).count > 1 ? (measure.higherIsBetter ? finite.max() : finite.min()) : nil
+        let differs = best.map { best in finite.contains { !isSame($0, best, measure) } } ?? false
         let base = measure.value(baseline)
         GridRow {
             Text(measure.title)
@@ -371,7 +388,7 @@ private struct CompareTable: View {
                 .help(measure.help)
             ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
                 let value = values[index]
-                let isBest = value.isFinite && value == best
+                let isBest = differs && value.isFinite && best.map { isSame(value, $0, measure) } == true
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(text(value, measure: measure, server: server))
                         .font(.callout.monospacedDigit().weight(isBest ? .bold : .regular))
@@ -383,6 +400,15 @@ private struct CompareTable: View {
                 .padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(isBest ? accent.opacity(0.12) : .clear))
             }
+        }
+    }
+
+    /// Two values that read the same are equal, whatever their last decimals.
+    private func isSame(_ a: Double, _ b: Double, _ measure: Measure) -> Bool {
+        switch measure.unit {
+        case .ms: Format.ms(a) == Format.ms(b)
+        case .rate: Format.percent(a) == Format.percent(b)
+        case .websites: a == b
         }
     }
 
@@ -450,7 +476,6 @@ private struct SpeedCurveChart: View {
 
     private struct Point: Identifiable {
         let id: String
-        let series: String
         let ms: Double
         let share: Double
     }
@@ -473,7 +498,8 @@ private struct SpeedCurveChart: View {
             Chart {
                 ForEach(series) { line in
                     ForEach(points(line, limit: limit)) { point in
-                        LineMark(x: .value("Milliseconds", point.ms), y: .value("Answered", point.share), series: .value("Server", point.series))
+                        // By ID, as two servers can have the same name.
+                        LineMark(x: .value("Milliseconds", point.ms), y: .value("Answered", point.share), series: .value("Server", line.id.uuidString))
                             .interpolationMethod(.stepEnd)
                             .foregroundStyle(line.color)
                             .lineStyle(line.style)
@@ -556,13 +582,13 @@ private struct SpeedCurveChart: View {
     private func points(_ line: Series, limit: Double) -> [Point] {
         guard !line.sorted.isEmpty, line.attempts > 0 else { return [] }
         let stride = max(1, line.sorted.count / 200)
-        var points = [Point(id: "\(line.id)-start", series: line.name, ms: 0, share: 0)]
+        var points = [Point(id: "\(line.id)-start", ms: 0, share: 0)]
         var index = stride - 1
         while index < line.sorted.count, line.sorted[index] <= limit {
-            points.append(Point(id: "\(line.id)-\(index)", series: line.name, ms: line.sorted[index], share: Double(index + 1) / Double(line.attempts)))
+            points.append(Point(id: "\(line.id)-\(index)", ms: line.sorted[index], share: Double(index + 1) / Double(line.attempts)))
             index += stride
         }
-        points.append(Point(id: "\(line.id)-end", series: line.name, ms: limit, share: line.share(within: limit)))
+        points.append(Point(id: "\(line.id)-end", ms: limit, share: line.share(within: limit)))
         return points
     }
 }
@@ -641,7 +667,7 @@ private struct WebsiteComparison: View {
                     let times = servers.map { $0.domainStats[domain]?.mean ?? .infinity }
                     let best = times.min()
                     GridRow {
-                        Text(domain).font(.caption).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160, alignment: .leading)
+                        Text(DomainParser.readable(domain)).font(.caption).lineLimit(1).truncationMode(.middle).frame(maxWidth: 160, alignment: .leading)
                         ForEach(Array(times.enumerated()), id: \.offset) { _, time in
                             Text(Format.ms(time))
                                 .font(.caption.monospacedDigit().weight(time == best && time.isFinite ? .bold : .regular))
@@ -674,43 +700,58 @@ private struct PastTestsCard: View {
         let history = ComparisonHistory(servers: servers, baseline: baseline, runs: runs, metric: metric)
         CompareCard(title: "Across your saved tests", subtitle: subtitle(history), icon: "clock.arrow.circlepath") {
             if history.tests < 2 {
-                Text("Only one saved test has two or more of these servers so far. Run more tests to see whether these results hold up.")
+                let checked = history.unchecked > 0 ? "with a connection check " : ""
+                Text("\(history.tests == 0 ? "No saved test \(checked)has two or more of these servers yet" : "Only one saved test \(checked)has two or more of these servers so far"). Run more tests to see whether these results hold up.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
-                    GridRow {
-                        Text("Server")
-                        Text("Fastest of these")
-                        Text("Against \(baseline.name)")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    ForEach(servers) { server in
-                        let record = history.record(for: server)
-                        GridRow {
-                            HStack(spacing: 8) {
-                                ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 18)
-                                Text(server.name).font(.callout).lineLimit(1)
-                            }
-                            Text(record.map { "\($0.fastest) of \($0.tests) test\($0.tests == 1 ? "" : "s")" } ?? "Not in other tests")
-                                .font(.callout.monospacedDigit())
-                            if server.id == baseline.id {
-                                Text("Baseline").font(.callout).foregroundStyle(.secondary)
-                            } else if let record, record.againstBaseline > 0 {
-                                AgainstBaseline(record: record)
-                            } else {
-                                Text("Never tested together").font(.callout).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                ViewThatFits(in: .horizontal) {
+                    table(history)
+                    ScrollView(.horizontal) { table(history) }
                 }
-                Text("Each test is judged on its own, by \(metric.title.lowercased()), with the same noise test as above.")
+                Text(explanation(history))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func table(_ history: ComparisonHistory) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
+            GridRow {
+                Text("Server")
+                Text(metric == .serverDistance ? "Nearest of these" : "Fastest of these")
+                Text("Against \(baseline.name)")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            ForEach(servers) { server in
+                let record = history.record(for: server)
+                GridRow {
+                    HStack(spacing: 8) {
+                        ServerAvatar(name: server.avatarName, color: server.color, isSystem: server.isSystem, size: 18)
+                        Text(server.name).font(.callout).lineLimit(1)
+                    }
+                    Text(record.map { "\($0.fastest) of \(Format.count($0.tests, "test"))" } ?? "Not in other tests")
+                        .font(.callout.monospacedDigit())
+                    if server.id == baseline.id {
+                        Text("Baseline").font(.callout).foregroundStyle(.secondary)
+                    } else if let record, record.againstBaseline > 0 {
+                        AgainstBaseline(record: record, metric: metric)
+                    } else {
+                        Text("Never tested together").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func explanation(_ history: ComparisonHistory) -> String {
+        let fallback = metric == .lookupAndConnection ? " (or by overall score, if it has no connection check)" : ""
+        let leftOut = history.unchecked > 0 ? " \(Format.count(history.unchecked, "more test")) without a connection check can't be judged this way." : ""
+        return "Each test is judged on its own, by \(metric.title.lowercased())\(fallback), with the same noise test as above.\(leftOut)"
     }
 
     private func subtitle(_ history: ComparisonHistory) -> String {
@@ -722,14 +763,16 @@ private struct PastTestsCard: View {
 
 private struct AgainstBaseline: View {
     let record: ComparisonHistory.Record
+    let metric: RankingMetric
 
     var body: some View {
+        let (less, more) = metric.comparatives
         HStack(spacing: 12) {
-            count(record.faster, "faster", icon: "checkmark.circle.fill", color: .green)
+            count(record.faster, less, icon: "checkmark.circle.fill", color: .green)
             count(record.same, "same", icon: "equal.circle.fill", color: .secondary)
-            count(record.slower, "slower", icon: "arrow.down.circle.fill", color: .orange)
+            count(record.slower, more, icon: "arrow.down.circle.fill", color: .orange)
         }
-        .help("Clearly faster in \(record.faster), no real difference in \(record.same), clearly slower in \(record.slower) of the \(record.againstBaseline) tests with both.")
+        .help("Clearly \(less) in \(record.faster), no real difference in \(record.same), clearly \(more) in \(record.slower) of the \(Format.count(record.againstBaseline, "test")) with both.")
     }
 
     private func count(_ value: Int, _ label: String, icon: String, color: Color) -> some View {

@@ -54,25 +54,18 @@ struct StatisticsTable: View {
         }
         .sorted(using: sortOrder)
 
+        // What the columns need side by side.
+        let width: CGFloat = checked ? 1080 : 810
+
         VStack(alignment: .leading, spacing: 8) {
-            // Two tables, as choosing columns with `if` needs macOS 14.4.
-            Group {
-                if checked {
-                    Table(rows, sortOrder: $sortOrder) {
-                        leadingColumns
-                        lookupColumns
-                        connectionColumns
-                    }
-                } else {
-                    Table(rows, sortOrder: $sortOrder) {
-                        leadingColumns
-                        lookupColumns
-                    }
+            ViewThatFits(in: .horizontal) {
+                table(rows, checked: checked)
+                    .frame(minWidth: width, idealWidth: width, maxWidth: .infinity)
+                ScrollView(.horizontal) {
+                    table(rows, checked: checked)
+                        .frame(width: width)
                 }
             }
-            .tableStyle(.inset(alternatesRowBackgrounds: true))
-            .scrollDisabled(true)
-            .frame(height: CGFloat(rows.count) * 40 + 34)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
 
@@ -81,6 +74,27 @@ struct StatisticsTable: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func table(_ rows: [Row], checked: Bool) -> some View {
+        // Two tables, as choosing columns with `if` needs macOS 14.4.
+        Group {
+            if checked {
+                Table(rows, sortOrder: $sortOrder) {
+                    leadingColumns
+                    connectionColumns
+                    lookupColumns
+                }
+            } else {
+                Table(rows, sortOrder: $sortOrder) {
+                    leadingColumns
+                    lookupColumns
+                }
+            }
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .scrollDisabled(true)
+        .frame(height: CGFloat(rows.count) * 40 + 34)
     }
 
     // Three groups: a table takes at most ten columns per block, and the type checker can't take them all at once.
@@ -105,6 +119,10 @@ struct StatisticsTable: View {
             Text(Format.ms(row.score)).fontWeight(.semibold).monospacedDigit()
         }
         .width(min: 50, ideal: 62, max: 100)
+    }
+
+    @TableColumnBuilder<Row, KeyPathComparator<Row>>
+    private var lookupColumns: some TableColumnContent<Row, KeyPathComparator<Row>> {
         TableColumn("Average", value: \.mean) { row in
             VStack(alignment: .leading, spacing: 1) {
                 Text(Format.ms(row.mean)).monospacedDigit()
@@ -114,10 +132,6 @@ struct StatisticsTable: View {
             }
         }
         .width(min: 46, ideal: 54, max: 100)
-    }
-
-    @TableColumnBuilder<Row, KeyPathComparator<Row>>
-    private var lookupColumns: some TableColumnContent<Row, KeyPathComparator<Row>> {
         TableColumn("Median", value: \.median) { Text(Format.ms($0.median)).monospacedDigit() }
         .width(min: 46, ideal: 54, max: 100)
         TableColumn("Fastest", value: \.minimum) { Text(Format.ms($0.minimum)).monospacedDigit() }
@@ -306,7 +320,7 @@ struct DomainMatrixView: View {
 
     /// Connection times once the test's destinations have been checked; lookup times otherwise.
     private var shownSource: GridSource {
-        !isLive && run.destinationCheck != nil ? source : .lookup
+        !isLive && run.destinations.isChecked ? source : .lookup
     }
 
     // MARK: Toolbar
@@ -320,7 +334,7 @@ struct DomainMatrixView: View {
         .labelsHidden()
         .fixedSize()
         .help("Lookup time: how fast each DNS answered. Connection time: how long it takes to connect to the server each DNS pointed to, which shows whether it sends you to a near or far copy of the website. Lookup + connection: the two together, as a new visit uses them: one lookup, then three trips to the server.")
-        let showsSourcePicker = !isLive && run.destinationCheck != nil
+        let showsSourcePicker = !isLive && run.destinations.isChecked
 
         let filter = HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -610,7 +624,7 @@ struct DomainMatrixView: View {
                 : "Colour shows how much slower each connection was than to the nearest server any DNS found for that website."
             let numbers = valueMode == .delta ? " “+N” = milliseconds slower than the nearest." : ""
             let outline = markBest ? " · outlined = nearest for that website" : ""
-            let checked = run.destinationCheck.map { " Checked \(Format.date($0.date))." } ?? ""
+            let checked = run.destinations.check.map { " Checked \(Format.date($0.date))." } ?? ""
             return base + numbers + " ✕ couldn't connect · empty = no address from that DNS" + outline + " · click a website for every server's time." + checked
         }
         let base = colour == .time
@@ -795,7 +809,7 @@ private struct DomainHighlights: View {
                 .foregroundStyle(tint)
             ForEach(rows, id: \.0) { domain, value in
                 HStack {
-                    Text(domain).lineLimit(1)
+                    Text(DomainParser.readable(domain)).lineLimit(1)
                     Spacer()
                     Text(Format.ms(value)).monospacedDigit().foregroundStyle(.secondary)
                 }

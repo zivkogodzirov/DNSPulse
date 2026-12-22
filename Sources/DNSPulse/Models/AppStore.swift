@@ -8,6 +8,8 @@ final class AppStore: ObservableObject {
     @Published var websites: [Website]
     @Published var settings: AppSettings
     @Published var history: [BenchmarkRun] = []
+    /// Saved files that couldn't be read, in full or in part, until the user has been told.
+    @Published var loadProblems: [SavedFile.Problem] = []
     /// Maps a network's earlier fingerprint to its current one (set by NetworkStore), so saved tests stay with a
     /// network whose fingerprint changed.
     var resolveNetworkID: ((String) -> String?)? {
@@ -23,46 +25,39 @@ final class AppStore: ObservableObject {
         static let history = "history.json"
     }
 
-    nonisolated static let folder: URL = {
-        if let override = ProcessInfo.processInfo.environment["DNSPULSE_DATA_DIR"], !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
-        }
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("DNS Pulse", isDirectory: true)
-    }()
-
-    private nonisolated static let ioQueue = DispatchQueue(label: "app.dnspulse.store", qos: .utility)
-
     init() {
-        servers = Self.storedValue([DNSServer].self, file: Files.servers) ?? DefaultData.servers
-        websites = Self.storedValue([Website].self, file: Files.websites) ?? DefaultData.websites
-        settings = Self.storedValue(AppSettings.self, file: Files.settings) ?? AppSettings()
-        addNewDefaultServers()
+        let savedServers = SavedFile.loadList(of: DNSServer.self, from: Files.servers)
+        let savedWebsites = SavedFile.loadList(of: Website.self, from: Files.websites)
+        let savedSettings = SavedFile.load(AppSettings.self, from: Files.settings)
+        servers = savedServers.value ?? DefaultData.servers
+        websites = savedWebsites.value ?? DefaultData.websites
+        settings = savedSettings.value ?? AppSettings()
+        // How many tests to keep was lost with the settings, so none are deleted until someone chooses again.
+        if savedSettings.problem != nil { settings.historyLimit = AppSettings.maxHistoryLimit }
+        let isUpdated = addNewDefaultServers()
 
         // Save the default lists on first launch so server and website IDs stay the same from launch to launch
         // (saved results refer to servers by ID), and the settings, which record how current the server list is.
-        if Self.storedValue([DNSServer].self, file: Files.servers) == nil { Self.write(servers, file: Files.servers) }
-        if Self.storedValue([Website].self, file: Files.websites) == nil { Self.write(websites, file: Files.websites) }
-        if Self.storedValue(AppSettings.self, file: Files.settings) == nil { Self.write(settings, file: Files.settings) }
+        if savedServers.needsSaving || isUpdated { SavedFile.write(servers, to: Files.servers) }
+        if savedWebsites.needsSaving { SavedFile.write(websites, to: Files.websites) }
+        if savedSettings.needsSaving || isUpdated { SavedFile.write(settings, to: Files.settings) }
 
-        persist($servers, to: Files.servers)
-        persist($websites, to: Files.websites)
-        persist($settings, to: Files.settings)
-        // `@Published` sends the new value before it's stored, so trim on the next turn, once the new limit is set.
-        $settings.map(\.historyLimit).removeDuplicates().dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.trimHistory() }
-            .store(in: &subscriptions)
+        SavedFile.autosave($servers, to: Files.servers, in: &subscriptions)
+        SavedFile.autosave($websites, to: Files.websites, in: &subscriptions)
+        SavedFile.autosave($settings, to: Files.settings, in: &subscriptions)
 
         // History can be large, so load it off the main thread.
         Task {
-            let loaded = await Task.detached(priority: .userInitiated) {
-                Self.storedValue([BenchmarkRun].self, file: Files.history) ?? []
+            let saved = await Task.detached(priority: .userInitiated) {
+                SavedFile.loadList(of: BenchmarkRun.self, from: Files.history)
             }.value
-            history = loaded + history.filter { run in !loaded.contains { $0.id == run.id } }
-            persist($history, to: Files.history, pretty: false)
+            // A short test can finish while a long history is still loading. It's newer than everything in there.
+            let isAhead = !history.isEmpty
+            history += saved.value ?? []
+            if saved.problem != nil || isAhead { SavedFile.write(history, to: Files.history, pretty: false) }
+            SavedFile.autosave($history, to: Files.history, pretty: false, in: &subscriptions)
             updateNetworkIDs()
+            loadProblems += [savedServers.problem, savedWebsites.problem, savedSettings.problem, saved.problem].compactMap { $0 }
         }
     }
 
@@ -120,15 +115,14 @@ final class AppStore: ObservableObject {
     }
 
     /// Gives a list saved by an earlier version the servers added to the defaults since, once, so deleting them
-    /// sticks. They go in with the other encrypted servers, before the DoH ones.
-    private func addNewDefaultServers() {
-        guard settings.serverCatalog < DefaultData.serverCatalog else { return }
+    /// sticks. They go in with the other encrypted servers, before the DoH ones. Returns whether the list was behind.
+    private func addNewDefaultServers() -> Bool {
+        guard settings.serverCatalog < DefaultData.serverCatalog else { return false }
         var keys = Set(servers.map(\.dedupeKey))
         let added = DefaultData.serversAdded(after: settings.serverCatalog).filter { keys.insert($0.dedupeKey).inserted }
         servers.insert(contentsOf: added, at: servers.firstIndex { $0.proto == .doh } ?? servers.endIndex)
         settings.serverCatalog = DefaultData.serverCatalog
-        if !added.isEmpty, Self.storedValue([DNSServer].self, file: Files.servers) != nil { Self.write(servers, file: Files.servers) }
-        Self.write(settings, file: Files.settings)
+        return true
     }
 
     // MARK: Websites
@@ -221,41 +215,22 @@ final class AppStore: ObservableObject {
 
     /// Keeps the newest `historyLimit` tests you started and, separately, the newest `historyLimit` automatic
     /// checks, so background checks never push your own tests out of History.
-    func trimHistory() {
-        let limit = max(1, settings.historyLimit)
-        let kept = Set(history.filter { $0.trigger == nil }.prefix(limit).map(\.id))
-            .union(history.filter { $0.trigger != nil }.prefix(limit).map(\.id))
+    private func trimHistory() {
+        let kept = newestTests(settings.historyLimit)
         if kept.count < history.count { history.removeAll { !kept.contains($0.id) } }
     }
 
-    // MARK: Persistence
-
-    private func persist<Value: Encodable>(_ publisher: Published<Value>.Publisher, to file: String, pretty: Bool = true) {
-        publisher
-            .dropFirst()
-            .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
-            .sink { value in Self.write(value, file: file, pretty: pretty) }
-            .store(in: &subscriptions)
+    private func newestTests(_ limit: Int) -> Set<UUID> {
+        let limit = max(1, limit)
+        return Set(history.filter { $0.trigger == nil }.prefix(limit).map(\.id))
+            .union(history.filter { $0.trigger != nil }.prefix(limit).map(\.id))
     }
 
-    nonisolated static func storedValue<Value: Decodable>(_ type: Value.Type, file: String) -> Value? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(file)) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(type, from: data)
-    }
+    /// How many saved tests keeping only the last `limit` would delete. Settings asks before it does.
+    func testsOver(limit: Int) -> Int { history.count - newestTests(limit).count }
 
-    nonisolated static func write<Value: Encodable>(_ value: Value, file: String, pretty: Bool = true) {
-        ioQueue.async {
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                if pretty { encoder.outputFormatting = [.prettyPrinted, .sortedKeys] }
-                try encoder.encode(value).write(to: folder.appendingPathComponent(file), options: .atomic)
-            } catch {
-                NSLog("DNS Pulse: could not save \(file): \(error.localizedDescription)")
-            }
-        }
+    func setHistoryLimit(_ limit: Int) {
+        settings.historyLimit = limit
+        trimHistory()
     }
 }

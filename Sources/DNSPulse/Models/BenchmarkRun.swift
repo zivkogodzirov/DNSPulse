@@ -28,11 +28,6 @@ struct BucketStat: Codable, Hashable {
     }
 }
 
-/// What a retried lookup did to the failure it was retrying.
-enum RetestOutcome {
-    case answered, leftOut, failedAgain
-}
-
 struct LatencyStats {
     let count: Int
     let mean: Double
@@ -103,7 +98,7 @@ struct LatencyStats {
 /// What the latest retest of a test's failed lookups did.
 struct RunRetest: Codable, Hashable {
     var date = Date()
-    /// Failed lookups tried again, and how many of them answered.
+    /// How many times failed websites were asked again, and how many of those lookups were answered.
     var tried = 0
     var answered = 0
     /// Of those tried, how many turned out not to count (see `BenchmarkCore.isLeftOut`).
@@ -138,10 +133,13 @@ struct ServerResult: Identifiable, Codable {
     /// Per website, the first address of each answer: up to three different ones, as answers can rotate. Nil when the
     /// test didn't keep them (Uncached mode, record types without addresses, or tests from before they were kept).
     private(set) var destinations: [String: [String]]?
+    /// What this server lost in all the test's retests, without the websites that have a problem of their own. Nil until
+    /// there is one.
+    private(set) var retestTally: RetestTally?
     /// The failure rate the score charges, set by the run (see `FailureCharge`); nil charges the server's own.
     var chargedFailureRate: Double?
     /// Set by the run once its destinations are checked: the average time to connect to the servers this one sent
-    /// you to, nil when none of them connected.
+    /// you to, nil when none of them connected though other servers' did.
     var connectionTime: Double?
     var isConnectionChecked = false
     /// Statistics worked out from the lookups above; `record(_:)` replaces it whenever they change.
@@ -150,10 +148,11 @@ struct ServerResult: Identifiable, Codable {
     /// Every stored property except the ones the run sets and `cache`, so saved files stay exactly as they were.
     private enum CodingKeys: String, CodingKey {
         case id, name, provider, address, proto, colorHex, isSystem, timeoutMs, latencies, nxdomain, timeouts,
-             serverErrors, networkErrors, lastError, domainStats, roundStats, leftOut, destinations
+             serverErrors, networkErrors, lastError, domainStats, roundStats, leftOut, destinations, retestTally
     }
 
-    init(server: DNSServer, address: String, timeoutMs: Int) {
+    /// `problem` says why the server couldn't be tested, if it couldn't.
+    init(server: DNSServer, address: String, timeoutMs: Int, problem: String? = nil) {
         id = server.id
         name = server.name
         provider = server.provider
@@ -162,6 +161,7 @@ struct ServerResult: Identifiable, Codable {
         colorHex = server.resolvedColorHex
         isSystem = server.isSystem
         self.timeoutMs = timeoutMs
+        lastError = problem
     }
 
     mutating func record(_ sample: BenchmarkSample) {
@@ -201,24 +201,66 @@ struct ServerResult: Identifiable, Codable {
         destinations = kept
     }
 
-    /// Applies a retried lookup to one of its website's failures. One that answered takes the failure's place, and one
-    /// that's left out removes it. One that fails again changes nothing, as it already counts as failed.
+    /// Remembers what a retest showed, and drops the failures that turn out not to count.
+    mutating func note(_ findings: RetestFindings) {
+        for site in findings.sites {
+            for sample in site.leftOut { replaceFailure(with: sample) }
+        }
+        let found = findings.tally
+        guard found.tried > 0 else { return }
+        var tally = retestTally ?? RetestTally()
+        tally.tried += found.tried
+        tally.lost += found.lost
+        retestTally = tally
+    }
+
+    /// What this server usually loses, as far as is known: in the test or in its retests, whichever is less. A passing
+    /// problem adds to the test's losses, and a website that never answers to the retests'.
+    var usualLosses: RetestTally {
+        let inTest = RetestTally(tried: attempts, lost: failures)
+        guard let retestTally, retestTally.lost * inTest.tried < inTest.lost * retestTally.tried else { return inTest }
+        return retestTally
+    }
+
+    /// Puts the retest's answers in the place of failures that have passed, starting with the websites that lost the
+    /// fewest tries. Returns how many it replaced.
+    mutating func replacePassedFailures(_ findings: RetestFindings, usualRate: Double) -> Int {
+        let sites = findings.answering.sorted { $0.lost * $1.tried < $1.lost * $0.tried }
+        let failed = sites.reduce(0) { $0 + (domainStats[$1.domain]?.failures ?? 0) }
+        // A problem can last into the first retest and pass before the next. Only this retest counts then, but it has to
+        // show that far more clearly: retesting a server that always loses lookups often enough would bring a lucky one.
+        if attempts > 0, RetestFindings.showsPassed(findings.tally, inTest: Double(failed) / Double(attempts), usual: usualRate, times: 100) {
+            retestTally = findings.tally
+        }
+        var passed = failed - RetestFindings.failuresToKeep(of: failed, attempts: attempts, tally: retestTally ?? RetestTally(), usual: usualRate)
+        let before = failures
+        for site in sites {
+            for answer in site.answers.prefix(min(passed, domainStats[site.domain]?.failures ?? 0)) {
+                replaceFailure(with: answer)
+                passed -= 1
+            }
+        }
+        return before - failures
+    }
+
+    /// Puts a retried lookup in the place of one of its website's failures, or removes the failure when the retry shows
+    /// that it doesn't count.
     ///
     /// A test saves failures per website, per round and per kind, but not which round or kind each website's were.
     /// So this takes the earliest round with a failure. An answer takes timeouts before errors, as they're what a
     /// dropout causes, and a lookup left out takes server errors, as that's what it was. The totals are exact either way.
-    mutating func applyRetest(_ sample: BenchmarkSample) -> RetestOutcome {
+    private mutating func replaceFailure(with sample: BenchmarkSample) {
         let result = sample.result
-        guard let stat = domainStats[sample.domain], stat.failures > 0 else { return .failedAgain }
+        guard let stat = domainStats[sample.domain], stat.failures > 0 else { return }
         let round = roundStats.firstIndex { $0.failures > 0 }
         if sample.isLeftOut {
             removeFailure(serverErrorsFirst: true)
             domainStats[sample.domain]?.failures -= 1
             if let round { roundStats[round].failures -= 1 }
             leaveOut(sample.domain)
-            return .leftOut
+            return
         }
-        guard result.status.isSuccess else { return .failedAgain }
+        guard result.status.isSuccess else { return }
         latencies.append(result.latencyMs)
         if result.status == .nxdomain { nxdomain += 1 }
         removeFailure(serverErrorsFirst: false)
@@ -226,7 +268,6 @@ struct ServerResult: Identifiable, Codable {
         domainStats[sample.domain]?.replaceFailure(with: result)
         if let round { roundStats[round].replaceFailure(with: result) }
         keepDestination(of: sample)
-        return .answered
     }
 
     private mutating func removeFailure(serverErrorsFirst: Bool) {
@@ -429,10 +470,11 @@ struct BenchmarkRun: Identifiable, Codable {
     var results: [ServerResult] {
         cache.charged {
             var results = FailureCharge.apply(to: recorded)
-            if let destinationCheck {
+            if let destinationCheck, !destinationCheck.isEmpty {
+                let times = DestinationReport.connectionTimes(of: results, in: destinationCheck)
                 for index in results.indices {
                     results[index].isConnectionChecked = true
-                    results[index].connectionTime = DestinationReport.averageConnectionTime(of: results[index], in: destinationCheck)
+                    results[index].connectionTime = times[results[index].id]
                 }
             }
             return results
@@ -447,24 +489,28 @@ struct BenchmarkRun: Identifiable, Codable {
         recorded[index].record(sample)
     }
 
-    /// Starts a new retest, remembering the score it may improve on.
-    mutating func beginRetest() {
+    /// Applies a retest that asked each server many times for the websites it failed on. Where that shows the failures
+    /// were a passing problem, its answers take their place. A server that goes on losing lookups keeps them, or trying
+    /// again and again would make it look as reliable as the others.
+    mutating func apply(retest samples: [BenchmarkSample]) {
         let best = winner(by: .score)
-        retest = RunRetest(recovered: retest?.recovered ?? 0, bestScoreBefore: best?.score, bestServerBefore: best?.name)
-    }
-
-    mutating func recordRetest(_ sample: BenchmarkSample, at index: Int) {
-        retest?.tried += 1
-        switch recorded[index].applyRetest(sample) {
-        case .answered:
-            retest?.answered += 1
-            retest?.recovered += 1
-        case .leftOut:
-            let leftOut = (retest?.leftOut ?? 0) + 1
-            retest?.leftOut = leftOut
-        case .failedAgain:
-            break
+        let leftOut = samples.filter(\.isLeftOut).count
+        var retest = RunRetest(tried: samples.count, answered: samples.filter { !$0.isLeftOut && $0.result.status.isSuccess }.count,
+                               leftOut: leftOut > 0 ? leftOut : nil, recovered: retest?.recovered ?? 0,
+                               bestScoreBefore: best?.score, bestServerBefore: best?.name)
+        var results = recorded
+        let findings = Dictionary(grouping: samples, by: \.serverID).mapValues(RetestFindings.init)
+        for index in results.indices {
+            if let found = findings[results[index].id] { results[index].note(found) }
         }
+        let losses = results.map(\.usualLosses)
+        for index in results.indices {
+            guard let found = findings[results[index].id] else { continue }
+            let others = losses.indices.filter { $0 != index }.map { losses[$0] }
+            retest.recovered += results[index].replacePassedFailures(found, usualRate: FailureCharge.usualRate(others))
+        }
+        recorded = results
+        self.retest = retest
     }
 
     var totalLookups: Int { recorded.reduce(0) { $0 + $1.attempts } }
@@ -478,16 +524,16 @@ struct BenchmarkRun: Identifiable, Codable {
         cache.destinations { DestinationReport(run: self) }
     }
 
-    /// Computed once per metric. Returning the same array each time also lets SwiftUI see that views built from it
-    /// haven't changed.
+    /// Best first; equal values, such as two servers that never connected, by score. Computed once per metric. Returning
+    /// the same array each time also lets SwiftUI see that views built from it haven't changed.
     func ranked(by metric: RankingMetric) -> [ServerResult] {
         cache.value(\.ranked, metric) {
-            let values = Dictionary(results.map { ($0.id, $0.value(for: metric)) }, uniquingKeysWith: { first, _ in first })
+            let values = Dictionary(results.map { ($0.id, (value: $0.value(for: metric), score: $0.score)) }, uniquingKeysWith: { first, _ in first })
             return results.sorted { a, b in
-                let va = values[a.id] ?? .infinity
-                let vb = values[b.id] ?? .infinity
-                if va == vb { return a.name.localizedStandardCompare(b.name) == .orderedAscending }
-                return va < vb
+                guard let x = values[a.id], let y = values[b.id] else { return false }
+                if x.value != y.value { return x.value < y.value }
+                if x.score != y.score { return x.score < y.score }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
             }
         }
     }
@@ -502,7 +548,7 @@ struct BenchmarkRun: Identifiable, Codable {
     }
 
     var summaryLine: String {
-        "\(rounds) round\(rounds == 1 ? "" : "s") · \(mode.title) · \(recordType.rawValue) · \(domains.count) websites · \(results.count) servers"
+        "\(Format.count(rounds, "round")) · \(mode.title) · \(recordType.rawValue) · \(Format.count(domains.count, "website")) · \(Format.count(results.count, "server"))"
             + (retest == nil ? "" : " · failed lookups retested")
     }
 }

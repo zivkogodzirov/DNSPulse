@@ -28,15 +28,15 @@ final class DoTClient: @unchecked Sendable {
         open.forEach { $0.close() }
     }
 
-    /// An idle open connection to the server, else a new one while there's room, else the least busy one.
-    /// The connection counts the lookup as in flight until `exchange` returns.
-    private func connection(host: String, port: UInt16) -> DoTConnection {
+    /// An idle open connection to the server (unless it has to be a new one), else a new one while there's room, else
+    /// the least busy one. The connection counts the lookup as in flight until `exchange` returns.
+    private func connection(host: String, port: UInt16, isNew: Bool = false) -> DoTConnection {
         let key = "\(host.lowercased()):\(port)"
         lock.lock()
         defer { lock.unlock() }
         var pool = (pools[key] ?? []).filter(\.isUsable)
         let chosen: DoTConnection
-        if let idle = pool.first(where: { $0.inFlight == 0 }) {
+        if !isNew, let idle = pool.first(where: { $0.inFlight == 0 }) {
             chosen = idle
         } else if pool.count < Self.maxConnectionsPerServer {
             chosen = DoTConnection(host: host, port: port)
@@ -50,18 +50,38 @@ final class DoTClient: @unchecked Sendable {
     }
 
     func perform(host: String, port: UInt16, packet: [UInt8], timeout: TimeInterval) async -> ProbeResult {
-        await connection(host: host, port: port).exchange(packet, timeout: timeout, keepsResponse: false).result
+        await lookUp(host: host, port: port, packet: packet, timeout: timeout, keepsResponse: false).result
     }
 
     /// Same lookup, also handing back the reply's bytes for diagnostics.
     func performKeepingResponse(host: String, port: UInt16, packet: [UInt8], timeout: TimeInterval) async -> (result: ProbeResult, response: [UInt8]?) {
-        await connection(host: host, port: port).exchange(packet, timeout: timeout, keepsResponse: true)
+        let outcome = await lookUp(host: host, port: port, packet: packet, timeout: timeout, keepsResponse: true)
+        return (outcome.result, outcome.response)
+    }
+
+    /// A server may close a connection at any moment, such as one it finds idle for too long, and a lookup on its way
+    /// there is lost with it. That's normal, and a Mac then asks again on a new connection. So this does too: once, with
+    /// the clock still running.
+    private func lookUp(host: String, port: UInt16, packet: [UInt8], timeout: TimeInterval, keepsResponse: Bool) async -> DoTConnection.Outcome {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let first = await connection(host: host, port: port).exchange(packet, timeout: timeout, keepsResponse: keepsResponse)
+        let spent = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000_000
+        guard first.lostConnection, spent < timeout else { return first }
+        var second = await connection(host: host, port: port, isNew: true).exchange(packet, timeout: timeout - spent, keepsResponse: keepsResponse)
+        if second.result.isAnswer { second.result.latencyMs += spent * 1000 }
+        return second
     }
 }
 
-/// One TLS connection and the lookups waiting on it. Everything except `closed` and `reserved` is touched only on `queue`.
+/// One TLS connection and the lookups waiting on it. Everything except `closed`, `retired` and `reserved` is touched
+/// only on `queue`.
 private final class DoTConnection: @unchecked Sendable {
-    typealias Outcome = (result: ProbeResult, response: [UInt8]?)
+    struct Outcome {
+        var result: ProbeResult
+        var response: [UInt8]?
+        /// The connection closed before the answer came, so another one may still get it.
+        var lostConnection = false
+    }
 
     private static let root = DispatchQueue(label: "app.dnspulse.dot", qos: .userInteractive, attributes: .concurrent)
 
@@ -92,6 +112,8 @@ private final class DoTConnection: @unchecked Sendable {
     private let connection: NWConnection
     private let stateLock = NSLock()
     private var closed = false
+    /// Gets no new lookups, and closes once the last one waiting on it is done.
+    private var retired = false
     /// Lookups handed this connection whose `exchange` hasn't returned yet.
     private var reserved = 0
     private var closeReason = "The connection closed"
@@ -100,6 +122,7 @@ private final class DoTConnection: @unchecked Sendable {
     private var unsent: [UInt16] = []
     private var pending: [UInt16: Lookup] = [:]
     private var buffer: [UInt8] = []
+    private var lastReceivedAt: UInt64 = 0
 
     init(host: String, port: UInt16) {
         let tcp = NWProtocolTCP.Options()
@@ -114,7 +137,7 @@ private final class DoTConnection: @unchecked Sendable {
     var isUsable: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return !closed
+        return !closed && !retired
     }
 
     var inFlight: Int {
@@ -150,16 +173,19 @@ private final class DoTConnection: @unchecked Sendable {
         } onCancel: {
             queue.async {
                 ticket.isCancelled = true
-                if let id = ticket.id { self.finish(id, (.failure(.cancelled), nil)) }
+                if let id = ticket.id { self.finish(id, Outcome(result: .failure(.cancelled))) }
             }
         }
     }
 
     private func start(_ ticket: Ticket, packet: [UInt8], timeout: TimeInterval, keepsResponse: Bool, continuation: CheckedContinuation<Outcome, Never>) {
-        guard !ticket.isCancelled else { return continuation.resume(returning: (.failure(.cancelled), nil)) }
-        guard isUsable else { return continuation.resume(returning: (.failure(.networkError, closeReason), nil)) }
+        guard !ticket.isCancelled else { return continuation.resume(returning: Outcome(result: .failure(.cancelled))) }
+        guard isUsable else {
+            // It closed before this lookup could go out.
+            return continuation.resume(returning: Outcome(result: .failure(.networkError, closeReason), lostConnection: true))
+        }
         guard packet.count >= 12, packet.count <= Int(UInt16.max) else {
-            return continuation.resume(returning: (.failure(.networkError, "Invalid query"), nil))
+            return continuation.resume(returning: Outcome(result: .failure(.networkError, "Invalid query")))
         }
 
         var id = UInt16.random(in: .min ... .max)
@@ -172,7 +198,7 @@ private final class DoTConnection: @unchecked Sendable {
         let lookup = Lookup(continuation: continuation, framed: Data(framed), keepsResponse: keepsResponse)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + timeout, leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in self?.finish(id, (.failure(.timeout), nil)) }
+        timer.setEventHandler { [weak self] in self?.timeOut(id) }
         lookup.timer = timer
         pending[id] = lookup
         timer.resume()
@@ -211,6 +237,7 @@ private final class DoTConnection: @unchecked Sendable {
             guard let self else { return }
             let receivedAt = DispatchTime.now().uptimeNanoseconds
             if let data, !data.isEmpty {
+                lastReceivedAt = receivedAt
                 buffer.append(contentsOf: data)
                 deliver(receivedAt: receivedAt)
             }
@@ -231,8 +258,19 @@ private final class DoTConnection: @unchecked Sendable {
             let header = message.withUnsafeBytes { DNSPacket.parseHeader($0) }
             guard let header, header.isResponse, let lookup = pending[header.id] else { continue }
             let latency = Double(receivedAt &- lookup.startedAt) / 1_000_000
-            finish(header.id, (.answered(rcode: header.rcode, latencyMs: latency), lookup.keepsResponse ? message : nil))
+            finish(header.id, Outcome(result: .answered(rcode: header.rcode, latencyMs: latency), response: lookup.keepsResponse ? message : nil))
         }
+    }
+
+    /// When nothing at all has come in since the lookup was made, the connection may be dead (routers forget them, and
+    /// networks change). So it's retired: every lookup still sent on it would time out too.
+    private func timeOut(_ id: UInt16) {
+        if let lookup = pending[id], lastReceivedAt < lookup.startedAt {
+            stateLock.lock()
+            retired = true
+            stateLock.unlock()
+        }
+        finish(id, Outcome(result: .failure(.timeout)))
     }
 
     private func finish(_ id: UInt16, _ outcome: Outcome) {
@@ -240,6 +278,7 @@ private final class DoTConnection: @unchecked Sendable {
         unsent.removeAll { $0 == id }
         lookup.timer?.cancel()
         lookup.continuation.resume(returning: outcome)
+        if pending.isEmpty, !isUsable { fail(.networkError, closeReason) }
     }
 
     /// Ends every waiting lookup and closes the connection, so the next lookup opens a new one.
@@ -253,7 +292,8 @@ private final class DoTConnection: @unchecked Sendable {
             connection.cancel()
         }
         unsent.removeAll()
-        for id in Array(pending.keys) { finish(id, (.failure(status, reason), nil)) }
+        let lostConnection = isReady && status == .networkError
+        for id in Array(pending.keys) { finish(id, Outcome(result: .failure(status, reason), lostConnection: lostConnection)) }
     }
 
     private static func describe(_ error: NWError) -> String {

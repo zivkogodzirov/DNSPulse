@@ -5,6 +5,7 @@ import SwiftUI
 struct ProfileGuideSheet: View {
     let guide: DNSActionCenter.ProfileGuide
 
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -31,6 +32,9 @@ struct ProfileGuideSheet: View {
                 Step(number: 1, text: "**Open the file** with the button below, or double-click it in Finder. macOS says the profile was downloaded for review.")
                 Step(number: 2, text: "Go to **System Settings › General › Device Management**. On older macOS it's **Privacy & Security › Profiles**.")
                 Step(number: 3, text: "Double-click **DNS Pulse – \(guide.serverName)**, click **Install…** and enter your Mac password.")
+                if let encrypted = dns.current.encrypted {
+                    Step(number: 4, text: "Remove **\(encrypted.name)**, the encrypted DNS your Mac uses now. With two of them installed, macOS may keep using the old one.")
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Good to know", systemImage: "info.circle")

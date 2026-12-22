@@ -37,23 +37,24 @@ struct WebsitesView: View {
         }
     }
 
-    private var visible: [Website] {
-        var list = store.websites.filter { website in
-            switch show {
-            case .all: true
-            case .enabled: website.isEnabled
-            case .disabled: !website.isEnabled
-            case .custom: website.isCustom
-            }
+    /// Whether the filters and the search show `website`.
+    private func isShown(_ website: Website) -> Bool {
+        let matches = switch show {
+        case .all: true
+        case .enabled: website.isEnabled
+        case .disabled: !website.isEnabled
+        case .custom: website.isCustom
         }
-        if let category { list = list.filter { $0.category == category } }
-        if !search.isEmpty { list = list.filter { $0.domain.localizedCaseInsensitiveContains(search) } }
-        list.sort(using: sortOrder)
-        return list
+        return matches && (category == nil || website.category == category)
+            && (search.isEmpty || [website.domain, DomainParser.readable(website.domain)].contains { $0.localizedCaseInsensitiveContains(search) })
     }
 
+    private var shownIDs: Set<Website.ID> { Set(store.websites.filter(isShown).map(\.id)) }
+    /// What buttons act on. A selected website the filters or search hide stays selected, but nothing happens to it.
+    private var shownSelection: Set<Website.ID> { selection.intersection(shownIDs) }
+
     var body: some View {
-        let rows = visible
+        let rows = store.websites.filter(isShown).sorted(using: sortOrder)
         VStack(spacing: 0) {
             header
             Divider()
@@ -71,7 +72,7 @@ struct WebsitesView: View {
                 LiteColumn("Website", value: \.domain, width: .flexible(min: 200, ideal: 300)) { website in
                     HStack(spacing: 10) {
                         CategoryIcon(category: website.category, size: 22)
-                        Text(website.domain).fontWeight(.medium).lineLimit(1)
+                        Text(DomainParser.readable(website.domain)).fontWeight(.medium).lineLimit(1)
                     }
                     .opacity(website.isEnabled ? 1 : 0.5)
                 }
@@ -83,12 +84,12 @@ struct WebsitesView: View {
                 }
             }
             .rowContextMenu(primaryActionName: "Edit") { ids in
-                contextMenu(for: ids)
+                contextMenu(for: ids.intersection(shownIDs))
             } primaryAction: { ids in
                 if let id = ids.first { edit(id) }
             }
             .rowAccessibilityLabel { website in
-                "\(website.domain), \(website.category.title), \(website.isEnabled ? "switched on" : "switched off")"
+                "\(DomainParser.readable(website.domain)), \(website.category.title), \(website.isEnabled ? "switched on" : "switched off")"
             }
             .emptyState {
                 if search.isEmpty {
@@ -97,7 +98,7 @@ struct WebsitesView: View {
                     ContentUnavailableView.search(text: search)
                 }
             }
-            .sectionDeleteCommand { requestDelete(selection) }
+            .sectionDeleteCommand { requestDelete(shownSelection) }
         }
         .sectionChrome(title: "Websites") { toolbar }
         .sheet(item: $sheet) { kind in
@@ -106,7 +107,7 @@ struct WebsitesView: View {
                 AddWebsitesSheet { domains, category, enabled in
                     let result = store.addDomains(domains, category: category, enabled: enabled)
                     if result.duplicates > 0 {
-                        message = "Added \(result.added) website\(result.added == 1 ? "" : "s"). \(result.duplicates) were already in the list."
+                        message = "Added \(Format.count(result.added, "website")). \(Self.known(result.duplicates))"
                     }
                 }
             case .edit(let website):
@@ -179,8 +180,8 @@ struct WebsitesView: View {
             .fixedSize()
             .help("Switch on only the most popular built-in websites. Your own websites are left as they are.")
             Group {
-                Button("All On") { store.setWebsites(Set(visible.map(\.id)), enabled: true) }
-                Button("All Off") { store.setWebsites(Set(visible.map(\.id)), enabled: false) }
+                Button("All On") { store.setWebsites(shownIDs, enabled: true) }
+                Button("All Off") { store.setWebsites(shownIDs, enabled: false) }
             }
             .fixedSize()
             HeaderSearchField(prompt: "Search websites", text: $search)
@@ -192,20 +193,21 @@ struct WebsitesView: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
+        let selected = shownSelection
         ToolbarItemGroup(placement: .primaryAction) {
             Button { sheet = .add } label: { Label("Add Websites", systemImage: "plus") }
                 .help("Add one or more websites")
-            Button { if let id = selection.first { edit(id) } } label: { Label("Edit", systemImage: "pencil") }
-                .disabled(selection.count != 1)
+            Button { if let id = selected.first { edit(id) } } label: { Label("Edit", systemImage: "pencil") }
+                .disabled(selected.count != 1)
                 .help("Edit the selected website")
-            Button { requestDelete(selection) } label: { Label("Delete", systemImage: "trash") }
-                .disabled(selection.isEmpty)
+            Button { requestDelete(selected) } label: { Label("Delete", systemImage: "trash") }
+                .disabled(selected.isEmpty)
                 .help("Delete the selected websites")
             Menu {
                 Button("Import Websites…") { importWebsites() }
                 Button("Import From Browser History…") { showHistoryImport = true }
                 Button("Export Websites…") {
-                    let text = store.websites.map(\.domain).joined(separator: "\n") + "\n"
+                    let text = store.websites.map { DomainParser.readable($0.domain) }.joined(separator: "\n") + "\n"
                     Exporter.save(text, name: "DNS Pulse websites.txt", type: .plainText)
                 }
                 Divider()
@@ -221,7 +223,7 @@ struct WebsitesView: View {
         if ids.count == 1, let id = ids.first {
             Button("Edit…") { edit(id) }
             if let website = store.websites.first(where: { $0.id == id }) {
-                Button("Copy Domain") { Exporter.copy(website.domain) }
+                Button("Copy Domain") { Exporter.copy(DomainParser.readable(website.domain)) }
             }
             Divider()
         }
@@ -261,19 +263,26 @@ struct WebsitesView: View {
     }
 
     private func importWebsites() {
-        guard let data = Exporter.open(types: [.plainText, .commaSeparatedText, .text]),
-              let text = String(data: data, encoding: .utf8) else { return }
-        let parsed = DomainParser.extract(from: text)
-        let limited = Array(parsed.valid.prefix(5000))
+        guard let data = Exporter.open(types: [.plainText, .commaSeparatedText, .text]) else { return }
+        let found = Exporter.parseWebsites(data)
+        let limited = Array(found.domains.prefix(5000))
         guard !limited.isEmpty else {
             message = "No website addresses were found in that file."
             return
         }
         let result = store.addDomains(limited, category: .other)
-        var note = "Imported \(result.added) website\(result.added == 1 ? "" : "s")."
-        if result.duplicates > 0 { note += " \(result.duplicates) were already in the list." }
-        if parsed.valid.count > limited.count { note += " Only the first 5,000 were used." }
+        var note = "Imported \(Format.count(result.added, "website"))."
+        if result.duplicates > 0 { note += " \(Self.known(result.duplicates))" }
+        if found.domains.count > limited.count { note += " Only the first 5,000 were used." }
+        if let first = found.skipped.first?.prefix(60) {
+            note += found.skipped.count == 1 ? " One line had no website address and was left out: “\(first)”."
+                : " \(found.skipped.count.formatted()) lines had no website address and were left out, such as “\(first)”."
+        }
         message = note
+    }
+
+    private static func known(_ count: Int) -> String {
+        count == 1 ? "One was already in the list." : "\(count.formatted()) were already in the list."
     }
 }
 
@@ -413,6 +422,6 @@ private struct EditWebsiteSheet: View {
         }
         .padding(20)
         .frame(width: 480)
-        .onAppear { domainText = website.domain }
+        .onAppear { domainText = DomainParser.readable(website.domain) }
     }
 }

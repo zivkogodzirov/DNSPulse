@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The servers the Compare tab shows for each test: up to five, one of them the baseline the others are measured
@@ -14,6 +15,12 @@ final class CompareSelection: ObservableObject {
 
     /// Only tests the user has changed the selection for, by test.
     @Published private var choices: [UUID: Choice] = [:]
+    /// The suggested servers and the baseline follow the DNS this Mac uses.
+    private var currentDNS: AnyCancellable?
+
+    private init() {
+        currentDNS = CurrentDNSMonitor.shared.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+    }
 
     /// The servers being compared, best first by `metric`.
     func servers(in run: BenchmarkRun, metric: RankingMetric) -> [ServerResult] {
@@ -22,9 +29,10 @@ final class CompareSelection: ObservableObject {
     }
 
     /// The chosen baseline, otherwise your current DNS, otherwise the best of `servers`.
-    func baseline(among servers: [ServerResult], in run: BenchmarkRun) -> ServerResult? {
+    func baseline(among servers: [ServerResult], in run: BenchmarkRun, metric: RankingMetric) -> ServerResult? {
         if let id = choices[run.id]?.baseline, let chosen = servers.first(where: { $0.id == id }) { return chosen }
-        return servers.first(where: \.isSystem) ?? servers.first
+        let current = CurrentDNSMonitor.shared.current.result(in: run, by: metric)
+        return servers.first { $0.id == current?.id } ?? servers.first
     }
 
     func contains(_ result: ServerResult, in run: BenchmarkRun, metric: RankingMetric) -> Bool {
@@ -70,13 +78,15 @@ final class CompareSelection: ObservableObject {
     /// Your current DNS and the best other servers. Where plain DNS is intercepted, encrypted servers come first:
     /// the plain DNS rows there mostly measure the same interceptor, so they'd only repeat your current DNS.
     static func suggested(for run: BenchmarkRun, metric: RankingMetric) -> [UUID] {
+        let dns = CurrentDNSMonitor.shared.current
         let answered = run.ranked(by: metric).filter { $0.successes > 0 }
-        let current = answered.first(where: \.isSystem)
-        let others = answered.filter { !run.isCurrentDNS($0) }
+        let current = dns.result(in: run, by: metric)
+        let same = Set(dns.results(in: run).map(\.id))
+        let others = answered.filter { !same.contains($0.id) }
         let ordered = run.interceptionDetected == true
             ? others.filter(\.proto.isEncrypted) + others.filter { !$0.proto.isEncrypted }
             : others
-        return ([current].compactMap { $0 } + ordered).prefix(limit).map(\.id)
+        return (answered.filter { $0.id == current?.id } + ordered).prefix(limit).map(\.id)
     }
 }
 
@@ -118,10 +128,10 @@ struct ComparisonVerdict {
     var isSmall: Bool { abs(change) < Self.smallChange }
 
     /// "33% faster", "20% slower" or "About the same".
-    var headline: String {
+    func headline(for metric: RankingMetric) -> String {
         if isSmall { return "About the same" }
-        let percent = Int((abs(change) * 100).rounded())
-        return change > 0 ? "\(percent)% faster" : "\(percent)% slower"
+        let (less, more) = metric.comparatives
+        return "\(Int((abs(change) * 100).rounded()))% \(change > 0 ? less : more)"
     }
 }
 
@@ -169,6 +179,8 @@ struct ComparisonHistory {
     private(set) var records: [String: Record] = [:]
     /// Tests with at least two of the compared servers.
     private(set) var tests = 0
+    /// More such tests, which can't say which servers are nearer because they have no connection check.
+    private(set) var unchecked = 0
     private(set) var modes: [TestMode] = []
 
     init(servers: [ServerResult], baseline: ServerResult?, runs: [BenchmarkRun], metric: RankingMetric) {
@@ -179,6 +191,11 @@ struct ComparisonHistory {
                 found[result.matchKey] = result
             }
             guard found.count >= 2 else { continue }
+            // Other rankings judge a test without a check by its score, but slower lookups don't make a server farther.
+            if metric == .serverDistance, run.usableMetric(metric) != metric {
+                unchecked += 1
+                continue
+            }
             tests += 1
             if !modes.contains(run.mode) { modes.append(run.mode) }
             let fastest = found.min { $0.value.value(for: metric) < $1.value.value(for: metric) }?.key

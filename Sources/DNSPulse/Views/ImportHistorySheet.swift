@@ -318,7 +318,7 @@ private struct SiteRow: View {
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 26, alignment: .trailing)
-            Text(site.domain)
+            Text(DomainParser.readable(site.domain))
                 .fontWeight(.medium)
                 .lineLimit(1)
                 .truncationMode(.middle)

@@ -26,6 +26,9 @@ struct ProbeResult: Sendable {
     var latencyMs: Double
     var detail: String?
 
+    /// Something came back, even if only an error, so the server is there and the network works.
+    var isAnswer: Bool { status.isSuccess || status == .serverError }
+
     static func failure(_ status: ProbeStatus, _ detail: String? = nil) -> ProbeResult {
         ProbeResult(status: status, latencyMs: 0, detail: detail)
     }
@@ -49,23 +52,55 @@ struct ProbeTarget: Sendable {
     let endpoint: Endpoint
     /// The address actually queried (the system DNS entry is resolved when a run starts).
     let resolvedAddress: String
+    /// The company that runs it (see `DNSServer.providerKey`).
+    var provider = ""
+    /// On this Mac or its own network, such as the router.
+    var isLocal = false
+
+    var isPlain: Bool {
+        if case .udp = endpoint { true } else { false }
+    }
 }
 
 enum ProbeSetupError: LocalizedError {
     case noSystemDNS
     case invalidAddress(String)
+    case lookupTooSlow(String)
     case invalidURL(String)
 
     var errorDescription: String? {
         switch self {
         case .noSystemDNS: "No system DNS server detected"
         case .invalidAddress(let address): "Can't use the address “\(address)”"
+        case .lookupTooSlow(let host): "Looking up the address of “\(host)” took too long"
         case .invalidURL(let url): "Invalid DNS-over-HTTPS URL “\(url)”"
         }
     }
 }
 
 enum DNSProber {
+    private static let preparing = DispatchQueue(label: "app.dnspulse.prepare", qos: .userInitiated, attributes: .concurrent)
+
+    /// Prepares every server at once. A server given by name needs a lookup of its own first, which can't be
+    /// interrupted and takes up to half a minute when the Mac's DNS doesn't answer. So it's only waited for until
+    /// `limit`, or until the task is cancelled.
+    static func prepare(_ servers: [DNSServer], limit: TimeInterval = 5) async -> [(server: DNSServer, outcome: Result<ProbeTarget, ProbeSetupError>)] {
+        await withTaskGroup(of: (Int, Result<ProbeTarget, ProbeSetupError>).self) { group in
+            for (index, server) in servers.enumerated() {
+                group.addTask {
+                    let outcome = FirstResult<Result<ProbeTarget, ProbeSetupError>>()
+                    let tooSlow = Result<ProbeTarget, ProbeSetupError>.failure(.lookupTooSlow(server.address))
+                    preparing.async { outcome.set(prepare(server)) }
+                    preparing.asyncAfter(deadline: .now() + limit) { outcome.set(tooSlow) }
+                    return (index, await withTaskCancellationHandler { await outcome.value } onCancel: { outcome.set(tooSlow) })
+                }
+            }
+            var outcomes: [Int: Result<ProbeTarget, ProbeSetupError>] = [:]
+            for await (index, outcome) in group { outcomes[index] = outcome }
+            return servers.enumerated().map { ($1, outcomes[$0]!) }
+        }
+    }
+
     static func prepare(_ server: DNSServer) -> Result<ProbeTarget, ProbeSetupError> {
         switch server.proto {
         case .udp:
@@ -80,22 +115,27 @@ enum DNSProber {
             return .success(ProbeTarget(
                 serverID: server.id,
                 endpoint: .udp(address: resolved.address, family: resolved.family),
-                resolvedAddress: host
+                resolvedAddress: host,
+                provider: server.providerKey,
+                isLocal: SocketAddress.isLocal(resolved.address, family: resolved.family)
             ))
         case .dot:
             var host = server.address.trimmingCharacters(in: .whitespaces)
             if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
             // Resolving now catches typos before a test starts; the connection itself looks the name up again.
-            guard SocketAddress.resolve(host: host, port: server.port) != nil else {
+            guard let resolved = SocketAddress.resolve(host: host, port: server.port) else {
                 return .failure(.invalidAddress(host))
             }
-            return .success(ProbeTarget(serverID: server.id, endpoint: .dot(host: host, port: server.port), resolvedAddress: host))
+            return .success(ProbeTarget(serverID: server.id, endpoint: .dot(host: host, port: server.port), resolvedAddress: host,
+                                        provider: server.providerKey, isLocal: SocketAddress.isLocal(resolved.address, family: resolved.family)))
         case .doh:
             let text = server.address.trimmingCharacters(in: .whitespaces)
-            guard let url = URL(string: text), url.scheme?.lowercased() == "https", url.host != nil else {
+            guard let url = URL(string: text), url.scheme?.lowercased() == "https", let host = url.host else {
                 return .failure(.invalidURL(text))
             }
-            return .success(ProbeTarget(serverID: server.id, endpoint: .doh(url), resolvedAddress: text))
+            let resolved = SocketAddress.isIPAddress(host) ? SocketAddress.resolve(host: host, port: 443) : nil
+            return .success(ProbeTarget(serverID: server.id, endpoint: .doh(url), resolvedAddress: text,
+                                        provider: server.providerKey, isLocal: resolved.map { SocketAddress.isLocal($0.address, family: $0.family) } ?? false))
         }
     }
 
@@ -197,13 +237,63 @@ enum InterceptionCheck {
     /// 192.0.2.0/24 is reserved for documentation (RFC 5737) and never routed, so no DNS server can live here.
     static let probeAddress = "192.0.2.53"
 
-    /// True when something answers a query sent to `probeAddress`.
+    static let lookups = 4
+
+    static let explanation = "DNS Pulse asks \(probeAddress) a few times, an address where no DNS server exists. If an answer comes back, something on your network is intercepting DNS."
+
+    /// True when something answers a query sent to `probeAddress`. Asks a few times, a moment apart, as one lost packet
+    /// would hide an interceptor.
     static func run(timeout: TimeInterval = 1.5) async -> Bool {
         guard let resolved = SocketAddress.resolve(host: probeAddress, port: 53) else { return false }
         let target = ProbeTarget(serverID: UUID(), endpoint: .udp(address: resolved.address, family: resolved.family), resolvedAddress: probeAddress)
-        let result = await DNSProber.probe(target, name: "example.com", type: .a, timeout: timeout)
-        // Any DNS reply counts, even REFUSED: a real reply can only come from an interceptor.
-        return result.status.isSuccess || (result.status == .serverError && result.latencyMs > 0)
+        return await withTaskGroup(of: Bool.self) { group in
+            for index in 0..<lookups {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(index) * 300_000_000)
+                    guard !Task.isCancelled else { return false }
+                    // Any DNS reply counts, even REFUSED: a real reply can only come from an interceptor.
+                    return await DNSProber.probe(target, name: "example.com", type: .a, timeout: timeout).isAnswer
+                }
+            }
+            for await isAnswered in group where isAnswered {
+                group.cancelAll()
+                return true
+            }
+            return false
+        }
+    }
+}
+
+/// Hands the first value it's given to whoever waits for it, and ignores later ones.
+private final class FirstResult<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Value?
+    private var continuation: CheckedContinuation<Value, Never>?
+
+    func set(_ value: Value) {
+        lock.lock()
+        guard result == nil else { return lock.unlock() }
+        result = value
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(returning: value)
+    }
+
+    /// Wait for it only once.
+    var value: Value {
+        get async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if let result {
+                    lock.unlock()
+                    continuation.resume(returning: result)
+                } else {
+                    self.continuation = continuation
+                    lock.unlock()
+                }
+            }
+        }
     }
 }
 
@@ -235,6 +325,28 @@ enum SocketAddress {
         var v4 = in_addr()
         var v6 = in6_addr()
         return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1
+    }
+
+    /// Whether an address is on this Mac, its own network or its provider's inner one, rather than on the internet.
+    static func isLocal(_ address: Data, family: Int32) -> Bool {
+        address.withUnsafeBytes { raw in
+            switch family {
+            case AF_INET:
+                let ip = UInt32(bigEndian: raw.loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr)
+                // 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12 and 192.168/16
+                let ranges: [(start: UInt32, bits: UInt32)] = [
+                    (0x0A00_0000, 8), (0x6440_0000, 10), (0x7F00_0000, 8), (0xA9FE_0000, 16), (0xAC10_0000, 12), (0xC0A8_0000, 16),
+                ]
+                return ranges.contains { (ip ^ $0.start) >> (32 - $0.bits) == 0 }
+            case AF_INET6:
+                // ::1, fc00::/7 and fe80::/10
+                return withUnsafeBytes(of: raw.loadUnaligned(as: sockaddr_in6.self).sin6_addr) { ip in
+                    ip[0] & 0xFE == 0xFC || (ip[0] == 0xFE && ip[1] & 0xC0 == 0x80) || (ip[15] == 1 && ip.dropLast().allSatisfy { $0 == 0 })
+                }
+            default:
+                return false
+            }
+        }
     }
 }
 
@@ -377,11 +489,17 @@ final class DoHClient: @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [String: URLSession] = [:]
 
+    /// Cancels the lookups under way and has the next ones open new connections.
+    ///
+    /// A lookup may have its session but not have started on it yet, and the app crashes when one starts on a session
+    /// that was shut down. So the old ones are shut down only after every such lookup is long over.
     func reset() {
         lock.lock()
-        sessions.values.forEach { $0.invalidateAndCancel() }
+        let old = Array(sessions.values)
         sessions.removeAll()
         lock.unlock()
+        for session in old { session.getAllTasks { $0.forEach { $0.cancel() } } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60) { old.forEach { $0.invalidateAndCancel() } }
     }
 
     private func session(for url: URL) -> URLSession {
@@ -413,7 +531,7 @@ final class DoHClient: @unchecked Sendable {
 
         let started = DispatchTime.now().uptimeNanoseconds
         do {
-            let (data, response) = try await session(for: url).data(for: request)
+            let (data, response) = try await reply(to: request, timeout: timeout)
             let latency = Double(DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
             guard let http = response as? HTTPURLResponse else {
                 return (.failure(.networkError, "Not an HTTP response"), nil)
@@ -433,6 +551,20 @@ final class DoHClient: @unchecked Sendable {
             return (.failure(.cancelled), nil)
         } catch {
             return (.failure(.networkError, error.localizedDescription), nil)
+        }
+    }
+
+    /// Asks once more on a new connection when the server closed the one in use, as `DoTClient` does.
+    private func reply(to request: URLRequest, timeout: TimeInterval) async throws -> (Data, URLResponse) {
+        let deadline = DispatchTime.now() + timeout
+        do {
+            return try await session(for: request.url!).data(for: request)
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            let now = DispatchTime.now()
+            guard now < deadline else { throw error }
+            var again = request
+            again.timeoutInterval = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+            return try await session(for: request.url!).data(for: again)
         }
     }
 }

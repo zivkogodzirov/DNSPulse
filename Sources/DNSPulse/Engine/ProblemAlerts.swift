@@ -4,12 +4,16 @@ import UserNotifications
 
 /// Something worth telling the user about after an automatic check.
 enum DNSProblem: Equatable {
-    /// The system DNS answered in a median `now` ms against a usual `usual` ms (the median of earlier checks).
-    case slower(now: Double, usual: Double, address: String)
-    case failures(failed: Int, total: Int, address: String)
-    /// The system DNS couldn't be used at all.
+    /// Your DNS answered in a median `now` ms against a usual `usual` ms (the median of earlier checks).
+    case slower(now: Double, usual: Double, dns: String)
+    case failures(failed: Int, total: Int, dns: String)
+    /// Your DNS couldn't be used at all.
     case unavailable(reason: String)
     case addressChanged(from: String, to: String)
+    /// Most other servers were slower too, or missed lookups too, so it's the connection rather than your DNS.
+    case slowConnection(now: Double, usual: Double)
+    /// `total` is 0 when your DNS didn't answer at all, so it wasn't tested.
+    case unreliableConnection(failed: Int, total: Int)
 
     static let slowdownFactor = 1.5
     /// Differences smaller than this are noise, whatever the ratio (2 ms → 3 ms is not a problem).
@@ -21,44 +25,72 @@ enum DNSProblem: Equatable {
     /// How many earlier checks are needed before "slower than usual" can be judged.
     static let minimumBaseline = 3
 
-    /// Checks an automatic run against the earlier automatic runs on the same network.
+    /// Checks an automatic run against the earlier automatic runs on the same network, for the DNS the Mac uses.
     /// `history` is every saved run (it may include `run` itself). Pure, so it can be tested with made-up runs.
-    static func find(in run: BenchmarkRun, history: [BenchmarkRun]) -> [DNSProblem] {
-        guard run.trigger != nil, let networkID = run.networkID, let system = run.systemResult else { return [] }
+    static func find(in run: BenchmarkRun, history: [BenchmarkRun], dns: CurrentDNS) -> [DNSProblem] {
+        let tested = dns.results(in: run)
+        // Current System DNS when two rows measured it: only that one shows when the DNS changed.
+        guard run.trigger != nil, let networkID = run.networkID, let mine = tested.first(where: \.isSystem) ?? tested.first else { return [] }
         let earlier = history
             .filter { $0.id != run.id && $0.trigger != nil && $0.networkID == networkID && $0.status == .completed && $0.date < run.date }
             .sorted { $0.date > $1.date }
-            .compactMap(\.systemResult)
-            .filter(\.wasSetUp)
+        // The other servers tell a problem with your DNS from one with the connection. Where plain DNS is intercepted,
+        // the same machine answers for all of it, so only the encrypted ones can.
+        let others = run.results.filter { !$0.isSameServer(as: mine) && (run.interceptionDetected != true || $0.proto.isEncrypted) }
+        func isShared(_ hasProblem: [Bool]) -> Bool {
+            hasProblem.filter { $0 }.count * 2 > hasProblem.count
+        }
+        /// Whether another server is failing too. Nil for one that never works on this network, such as an IPv6 server
+        /// without IPv6, as that says nothing about the connection.
+        func isFailing(_ other: ServerResult) -> Bool? {
+            if other.wasSetUp { return missesLookups(other) }
+            let before = earlier.compactMap { run in run.results.first { $0.isSameServer(as: other) } }
+            return before.isEmpty || before.contains { $0.successes > 0 } ? true : nil
+        }
         var problems: [DNSProblem] = []
 
-        // Judged on answered lookups only (failures are reported on their own), against earlier checks of the
-        // same DNS server.
-        let now = system.stats.median
-        let baseline = earlier
-            .filter { $0.address.caseInsensitiveCompare(system.address) == .orderedSame }
+        // Judged on answered lookups only (failures are reported on their own), against earlier checks of the same server.
+        if let time = medians(of: mine, in: earlier), isSlowdown(time) {
+            problems.append(isShared(others.compactMap { medians(of: $0, in: earlier) }.map(isSlowdown))
+                ? .slowConnection(now: time.now, usual: time.usual)
+                : .slower(now: time.now, usual: time.usual, dns: mine.nameAsCurrent))
+        }
+
+        if !mine.wasSetUp || missesLookups(mine) {
+            if isShared(others.compactMap(isFailing)) {
+                problems.append(.unreliableConnection(failed: mine.failures, total: mine.attempts))
+            } else if mine.wasSetUp {
+                problems.append(.failures(failed: mine.failures, total: mine.attempts, dns: mine.nameAsCurrent))
+            } else {
+                problems.append(.unavailable(reason: mine.lastError ?? "Unknown problem"))
+            }
+        }
+
+        if mine.isSystem, mine.wasSetUp, let previous = earlier.lazy.compactMap(\.systemResult).first(where: \.wasSetUp),
+           !previous.isSameServer(as: mine) {
+            problems.append(.addressChanged(from: previous.address, to: mine.address))
+        }
+        return problems
+    }
+
+    /// The median time of `result` and the median it usually has, or nil with too few earlier checks to know.
+    private static func medians(of result: ServerResult, in earlier: [BenchmarkRun]) -> (now: Double, usual: Double)? {
+        let before = earlier.lazy
+            .compactMap { run in run.results.first { $0.isSystem == result.isSystem && $0.wasSetUp && $0.isSameServer(as: result) } }
             .prefix(baselineSize)
             .map(\.stats.median)
             .filter(\.isFinite)
             .sorted()
-        if baseline.count >= minimumBaseline, now.isFinite {
-            let usual = LatencyStats.percentile(baseline, 0.5)
-            if now >= usual * slowdownFactor, now - usual >= minimumSlowdownMs {
-                problems.append(.slower(now: now, usual: usual, address: system.address))
-            }
-        }
+        guard before.count >= minimumBaseline, result.stats.median.isFinite else { return nil }
+        return (result.stats.median, LatencyStats.percentile(before, 0.5))
+    }
 
-        if !system.wasSetUp {
-            problems.append(.unavailable(reason: system.lastError ?? "Unknown problem"))
-        } else if system.failures >= minimumFailures, Double(system.failures) / Double(system.attempts) >= failureThreshold {
-            problems.append(.failures(failed: system.failures, total: system.attempts, address: system.address))
-        }
+    private static func isSlowdown(_ time: (now: Double, usual: Double)) -> Bool {
+        time.now >= time.usual * slowdownFactor && time.now - time.usual >= minimumSlowdownMs
+    }
 
-        if system.wasSetUp, let previous = earlier.first,
-           previous.address.caseInsensitiveCompare(system.address) != .orderedSame {
-            problems.append(.addressChanged(from: previous.address, to: system.address))
-        }
-        return problems
+    private static func missesLookups(_ result: ServerResult) -> Bool {
+        result.failures >= minimumFailures && result.failureRate >= failureThreshold
     }
 
     /// One notification for everything found, or nil when there is nothing to report.
@@ -77,19 +109,25 @@ enum DNSProblem: Equatable {
         case .failures: "Your DNS is missing lookups"
         case .unavailable: "Your DNS couldn't be tested"
         case .addressChanged: "Your DNS server changed"
+        case .slowConnection: "Your connection is slower than usual"
+        case .unreliableConnection: "Your connection is losing lookups"
         }
     }
 
     func detail(on network: String) -> String {
         switch self {
-        case let .slower(now, usual, address):
-            return "Your system DNS (\(address)) typically took \(Format.ms(now)) to answer on \(network), \(String(format: "%.1f", now / usual))× its usual \(Format.ms(usual))."
-        case let .failures(failed, total, address):
-            return "Your system DNS (\(address)) failed \(failed) of \(total) lookup\(total == 1 ? "" : "s") (\(Format.percent(Double(failed) / Double(total)))) on \(network)."
+        case let .slower(now, usual, dns):
+            return "Your DNS (\(dns)) typically took \(Format.ms(now)) to answer on \(network), \(String(format: "%.1f", now / usual))× its usual \(Format.ms(usual))."
+        case let .failures(failed, total, dns):
+            return "Your DNS (\(dns)) failed \(failed) of \(Format.count(total, "lookup")) (\(Format.percent(Double(failed) / Double(total)))) on \(network)."
         case let .unavailable(reason):
-            return "DNS Pulse couldn't use your system DNS on \(network): \(reason)."
+            return "DNS Pulse couldn't use your DNS on \(network): \(reason)."
         case let .addressChanged(from, to):
             return "On \(network), your Mac now uses \(to) for DNS instead of \(from). If you didn't change this, check your router or VPN."
+        case let .slowConnection(now, usual):
+            return "Most DNS servers were slower than usual on \(network), so it's probably your Wi-Fi or internet connection, not your DNS. Lookups typically took \(Format.ms(now)) instead of \(Format.ms(usual))."
+        case let .unreliableConnection(failed, total):
+            return "Most DNS servers missed lookups on \(network), so it's probably your Wi-Fi or internet connection, not your DNS, which \(total == 0 ? "didn't answer either" : "missed \(failed) of \(total)")."
         }
     }
 }

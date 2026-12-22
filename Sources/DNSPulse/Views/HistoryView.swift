@@ -39,7 +39,7 @@ struct HistoryView: View {
                                     .listRowSeparator(.hidden)
                             }
                         }
-                        Section("\(runs.count) saved test\(runs.count == 1 ? "" : "s")") {
+                        Section(Format.count(runs.count, "saved test")) {
                             ForEach(runs) { run in
                                 HistoryRow(run: run, metric: store.settings.rankingMetric)
                                     .tag(run.id)
@@ -84,7 +84,7 @@ struct HistoryView: View {
                     .help("Delete all saved tests")
             }
         }
-        .confirmationDialog("Delete all \(store.history.count) saved tests?", isPresented: $showClearConfirm) {
+        .confirmationDialog(store.history.count == 1 ? "Delete the saved test?" : "Delete all \(store.history.count) saved tests?", isPresented: $showClearConfirm) {
             Button("Delete All", role: .destructive) {
                 store.history.removeAll()
                 selection = nil
@@ -203,7 +203,8 @@ private struct HistoryRow: View {
     @EnvironmentObject private var networks: NetworkStore
 
     var body: some View {
-        let winner = run.winner(by: metric)
+        let usable = run.usableMetric(metric)
+        let winner = run.winner(by: usable)
         HStack(spacing: 10) {
             if let winner {
                 ServerAvatar(name: winner.avatarName, color: winner.color, isSystem: winner.isSystem, size: 30)
@@ -213,15 +214,12 @@ private struct HistoryRow: View {
                     .foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(winner?.name ?? "No answers").fontWeight(.semibold).lineLimit(1)
-                    Spacer()
-                    if let winner {
-                        Text(Format.ms(winner.value(for: metric)))
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                ViewThatFits(in: .horizontal) {
+                    // Without a connection check the test is ranked by its score, which can't be compared with the others.
+                    titleLine(winner, unit: usable == metric ? "" : " \(usable.shortTitle)")
+                    titleLine(winner, unit: "")
                 }
+                .help(usable == metric || winner == nil ? "" : "\(usable.title): this test has no connection check, so it can't be ranked by \(metric.title.lowercased()).")
                 HStack(spacing: 6) {
                     Text(Format.date(run.date)).font(.caption)
                     if let trigger = run.runTrigger {
@@ -234,7 +232,7 @@ private struct HistoryRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 HStack(spacing: 4) {
-                    Text("\(run.results.count) servers · \(run.domains.count) sites · \(run.rounds) rnd · \(run.mode.title)")
+                    Text("\(Format.count(run.results.count, "server")) · \(Format.count(run.domains.count, "site")) · \(run.rounds) rnd · \(run.mode.title)")
                     if run.status == .cancelled { TagLabel(text: "STOPPED", color: .orange) }
                 }
                 .font(.caption2)
@@ -244,21 +242,45 @@ private struct HistoryRow: View {
         }
         .padding(.vertical, 4)
     }
+
+    private func titleLine(_ winner: ServerResult?, unit: String) -> some View {
+        HStack {
+            Text(winner?.name ?? "No answers").fontWeight(.semibold).lineLimit(1)
+            Spacer()
+            if let winner {
+                Text(Format.ms(winner.value(for: run.usableMetric(metric))) + unit)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+    }
 }
 
-/// A small sparkline of the winning time across saved tests (oldest → newest).
+/// A small sparkline of the winning time across saved tests (oldest → newest), all by one measure: a line that jumps
+/// between scores and connection times would say nothing.
 private struct HistoryTrend: View {
     let history: [BenchmarkRun]
     let metric: RankingMetric
 
     var body: some View {
-        let values = history.reversed().compactMap { $0.winner(by: metric)?.value(for: metric) }.filter(\.isFinite)
-        VStack(alignment: .leading, spacing: 6) {
-            Text("BEST TIME PER TEST")
-                .font(.system(size: 9.5, weight: .bold))
-                .tracking(0.6)
+        let usable = history.filter { $0.usableMetric(metric) == metric }
+        let shown = usable.count > 1 ? metric : .score
+        let runs = usable.count > 1 ? usable : history
+        let values = runs.reversed().compactMap { $0.winner(by: shown)?.value(for: shown) }.filter(\.isFinite)
+        if values.count > 1, let low = values.min(), let high = values.max() {
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("BEST TIME PER TEST")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(0.6)
+                    Text(shown.title + (runs.count < history.count ? " · \(runs.count) of \(history.count) tests" : ""))
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .help(runs.count < history.count ? "Only tests with a connection check can be ranked by \(shown.title.lowercased())." : "")
+                }
                 .foregroundStyle(.secondary)
-            if values.count > 1, let low = values.min(), let high = values.max() {
                 Sparkline(values: values, low: low, high: high)
                     .frame(height: 38)
                 HStack {
@@ -269,8 +291,8 @@ private struct HistoryTrend: View {
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
             }
+            .padding(.vertical, 4)
         }
-        .padding(.vertical, 4)
     }
 }
 

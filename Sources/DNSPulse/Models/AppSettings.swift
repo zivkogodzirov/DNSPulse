@@ -111,6 +111,19 @@ enum RankingMetric: String, Codable, CaseIterable, Identifiable {
     /// Needs the test's destination check (see `DestinationChecker`); tests without one rank by Overall score.
     var needsConnections: Bool { self == .lookupAndConnection || self == .serverDistance }
 
+    /// What it's the time of, as in "3 ms less per lookup".
+    var unit: String {
+        switch self {
+        case .lookupAndConnection: "new website"
+        case .serverDistance: "connection"
+        default: "lookup"
+        }
+    }
+
+    /// How to say that one server has less time than another, and more. Server distance leaves out the lookups, so it
+    /// can't tell which DNS is faster, only which one sends you to nearer servers.
+    var comparatives: (less: String, more: String) { self == .serverDistance ? ("nearer", "farther") : ("faster", "slower") }
+
     /// A single best answer has no spread to test, so the fastest response can't say whether a lead is real.
     var hasNoiseTest: Bool { self != .minimum }
 
@@ -141,6 +154,7 @@ struct AppSettings: Codable, Equatable {
     var shuffle = true
     var rankingMetric: RankingMetric = .score
     var historyLimit = 30
+    static let maxHistoryLimit = 500
     var schedule: CheckSchedule = .off
     var notifyOnProblems = false
     var playSound = true
@@ -174,7 +188,7 @@ struct AppSettings: Codable, Equatable {
         serverCatalog = c.value(.serverCatalog, default: 0)
     }
 
-    /// Restores everything on the Testing tab, keeping appearance choices.
+    /// Restores everything on the Testing tab, and only that.
     mutating func resetTesting() {
         let d = AppSettings()
         rounds = d.rounds
@@ -185,7 +199,6 @@ struct AppSettings: Codable, Equatable {
         recordType = d.recordType
         mode = d.mode
         shuffle = d.shuffle
-        rankingMetric = d.rankingMetric
     }
 }
 

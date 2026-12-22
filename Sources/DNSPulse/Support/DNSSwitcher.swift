@@ -216,7 +216,7 @@ enum DNSSwitcher {
     }
 
     /// One spelling per address ("2606:4700:4700:0:0:0:0:1111" becomes "2606:4700:4700::1111"), so lists compare reliably.
-    private static func normalized(_ servers: [String]) -> [String] {
+    static func normalized(_ servers: [String]) -> [String] {
         servers.map { server in
             var address = in6_addr()
             var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
@@ -229,7 +229,7 @@ enum DNSSwitcher {
     // MARK: Helpers
 
     /// Runs a read-only tool and returns its standard output, or nil if it failed.
-    private static func run(_ path: String, _ arguments: [String]) -> String? {
+    static func run(_ path: String, _ arguments: [String]) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments

@@ -12,7 +12,7 @@ struct RetestFailuresBar: View {
 
     var body: some View {
         if allowsRetest, engine.isRetest, engine.isRunning {
-            RetestProgressRow(progress: engine.progress, isStopping: engine.phase == .stopping) { engine.stop() }
+            RetestProgressRow(progress: engine.progress, phase: engine.phase) { engine.stop() }
                 .card(padding: 14)
         } else if run.retest != nil || (allowsRetest && run.failedLookups > 0) {
             summary.card(padding: 14)
@@ -30,7 +30,7 @@ struct RetestFailuresBar: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title(failed: failed)).font(.headline)
                 if allowsRetest, failed > 0, blocked == nil {
-                    Text("A brief Wi-Fi dropout can fail lookups that normally work. This tries each one again on the same server: answers replace the failures and the score updates.")
+                    Text("A brief Wi-Fi dropout can fail lookups that normally work. This asks each server again, several times, for the websites it failed on. If the problem has passed, the answers replace the failures and the score updates. A server that keeps losing lookups keeps its failures.")
                 }
                 if let retest = run.retest {
                     Text(outcome(of: retest))
@@ -38,7 +38,7 @@ struct RetestFailuresBar: View {
                 if let blocked {
                     Text(blocked)
                 } else if allowsRetest, plan.skippedLookups > 0 {
-                    Text("\(plan.skippedLookups.formatted()) \(lookups(plan.skippedLookups)) can't be retried: their servers were removed or changed.")
+                    Text("\(Format.count(plan.skippedLookups, "lookup")) can't be retried: their servers were removed or changed.")
                 }
             }
             .font(.callout)
@@ -52,7 +52,7 @@ struct RetestFailuresBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(blocked != nil || engine.isRunning)
-                .help("Tries \(plan.lookups.formatted()) failed \(lookups(plan.lookups)) again.")
+                .help("Asks each server again for the websites it failed on, \(Format.count(plan.lookups, "lookup")) in all.")
             }
         }
     }
@@ -60,19 +60,31 @@ struct RetestFailuresBar: View {
     private func title(failed: Int) -> String {
         guard failed > 0 else { return "No failed lookups left" }
         let sites = Set(run.results.flatMap { result in result.domainStats.filter { $0.value.failures > 0 }.keys }).count
-        return "\(failed.formatted()) failed \(lookups(failed)) on \(sites.formatted()) website\(sites == 1 ? "" : "s")"
+        return "\(Format.count(failed, "failed lookup")) on \(Format.count(sites, "website"))"
     }
 
     private func outcome(of retest: RunRetest) -> String {
-        var text = "Last retest: \(retest.answered.formatted()) of \(retest.tried.formatted()) answered when tried again."
+        var text = "Last retest: \(retest.answered.formatted()) of \(Format.count(retest.tried, "lookup")) \(retest.tried == 1 ? "was" : "were") answered."
+        if let stillFailing { text += " \(stillFailing)" }
         if let leftOut = retest.leftOut, leftOut > 0 {
             text += " \(leftOut.formatted()) left out: the server refuses a made-up name under that website, but answers the real one."
         }
-        if let before = retest.bestScoreBefore, let best = run.winner(by: .score) {
+        if let before = retest.bestScoreBefore, let best = run.winner(by: .score),
+           Format.ms(before) != Format.ms(best.score) || retest.bestServerBefore != best.name {
             let name = retest.bestServerBefore.map { $0 == best.name ? "" : "\($0) " } ?? ""
             text += " Best score: \(name)\(Format.ms(before)) → \(best.name) \(Format.ms(best.score))."
         }
         return text
+    }
+
+    /// Why a retested test still has failures.
+    private var stillFailing: String? {
+        let servers = run.results.filter { $0.failures > 0 && $0.retestTally != nil }
+            .sorted { ($0.retestTally?.lost ?? 0, $0.failures) > ($1.retestTally?.lost ?? 0, $1.failures) }
+        guard let first = servers.first, let tally = first.retestTally else { return nil }
+        let what = tally.lost > 0 ? "lost \(tally.lost.formatted()) of \(tally.tried.formatted()) when asked again" : "still can't look up some of them"
+        guard servers.count > 1 else { return "\(first.name) \(what), so its failures stay." }
+        return "\(first.name) \(what) and \(Format.count(servers.count - 1, "other server")) kept failing too, so their failures stay."
     }
 
     /// For hovering over the summary: each website with failed lookups and the servers they failed on, most first.
@@ -92,9 +104,9 @@ struct RetestFailuresBar: View {
         var lines = ordered.prefix(shownSites).map { site in
             let names = site.servers.prefix(shownServers).map { "\($0.server.name)\($0.count > 1 ? " ×\($0.count)" : "") (\(Self.failureKind(of: $0.server)))" }
             let more = site.servers.count > shownServers ? " and \(site.servers.count - shownServers) more" : ""
-            return "\(site.domain): " + names.joined(separator: ", ") + more
+            return "\(DomainParser.readable(site.domain)): " + names.joined(separator: ", ") + more
         }
-        if ordered.count > shownSites { lines.append("…and \(ordered.count - shownSites) more websites") }
+        if ordered.count > shownSites { lines.append("…and \(Format.count(ordered.count - shownSites, "more website"))") }
         let plainFailed = ordered.contains { $0.servers.contains { $0.server.proto == .udp } }
         if run.interceptionDetected == true, plainFailed {
             lines.append("")
@@ -110,8 +122,6 @@ struct RetestFailuresBar: View {
         return "timed out or error"
     }
 
-    private func lookups(_ count: Int) -> String { count == 1 ? "lookup" : "lookups" }
-
     /// Retesting on another network would mix two networks' results in one test.
     private func blockedReason(_ plan: RetestPlan) -> String? {
         guard run.failedLookups > 0 else { return nil }
@@ -126,22 +136,22 @@ struct RetestFailuresBar: View {
 /// Redraws a few times a second without touching the page around it.
 private struct RetestProgressRow: View {
     @ObservedObject var progress: BenchmarkProgress
-    let isStopping: Bool
+    let phase: BenchmarkEngine.Phase
     let onStop: () -> Void
 
     var body: some View {
         HStack(spacing: 14) {
             ProgressView().controlSize(.small)
             VStack(alignment: .leading, spacing: 6) {
-                Text(isStopping ? "Stopping…" : "Retesting failed websites…").font(.headline)
+                Text(phase == .stopping ? "Stopping…" : phase == .waitingForNetwork ? "Waiting for the network…" : "Retesting failed websites…").font(.headline)
                 ProgressView(value: progress.fraction).progressViewStyle(.linear)
-                Text("\(progress.completedLookups.formatted()) of \(progress.totalLookups.formatted()) lookups\(progress.currentDomain.isEmpty ? "" : " · \(progress.currentDomain)")")
+                Text("\(progress.completedLookups.formatted()) of \(progress.totalLookups.formatted()) lookups\(progress.currentDomain.isEmpty ? "" : " · \(DomainParser.readable(progress.currentDomain))")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 12)
-            Button("Stop", action: onStop).disabled(isStopping)
+            Button("Stop", action: onStop).disabled(phase == .stopping)
         }
     }
 }

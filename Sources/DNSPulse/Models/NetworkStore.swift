@@ -18,6 +18,7 @@ final class NetworkStore: ObservableObject {
     let switched = PassthroughSubject<NetworkProfile, Never>()
 
     private weak var store: AppStore?
+    private var loadProblem: SavedFile.Problem?
     private var lastKnownID: String?
     private var retriedFingerprint: String?
     private var dynamicStore: SCDynamicStore?
@@ -25,12 +26,11 @@ final class NetworkStore: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
 
     init(monitor: Bool = true) {
-        networks = AppStore.storedValue([NetworkProfile].self, file: Self.file) ?? []
-        $networks
-            .dropFirst()
-            .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
-            .sink { value in AppStore.write(value, file: Self.file) }
-            .store(in: &subscriptions)
+        let saved = SavedFile.loadList(of: NetworkProfile.self, from: Self.file)
+        networks = saved.value ?? []
+        loadProblem = saved.problem
+        if saved.problem != nil { SavedFile.write(networks, to: Self.file) }
+        SavedFile.autosave($networks, to: Self.file, in: &subscriptions)
         if monitor {
             startMonitoring()
             refresh(after: 0)
@@ -64,6 +64,8 @@ final class NetworkStore: ObservableObject {
         engine.networkProvider = { [weak self] in self?.current }
         self.store = store
         store.resolveNetworkID = { [weak self] id in self?.profile(id)?.id }
+        if let loadProblem { store.loadProblems.append(loadProblem) }
+        loadProblem = nil
     }
 
     func rename(_ id: String, to name: String) {

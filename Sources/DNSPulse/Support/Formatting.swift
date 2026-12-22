@@ -57,9 +57,15 @@ enum Format {
         return String(format: "%.0f", value)
     }
 
+    /// "100%" only for all of it: 9,999 of 10,000 is "99.9%", so a failure never disappears in the rounding.
     static func percent(_ value: Double) -> String {
-        if value >= 0.9995 { return "100%" }
-        return String(format: "%.1f%%", value * 100)
+        if value >= 1 { return "100%" }
+        return String(format: "%.1f%%", Swift.min(value * 100, 99.9))
+    }
+
+    /// "1 website", "1,200 websites".
+    static func count(_ number: Int, _ noun: String) -> String {
+        "\(number.formatted()) \(noun)\(number == 1 ? "" : "s")"
     }
 
     static func duration(_ seconds: TimeInterval) -> String {

@@ -65,6 +65,7 @@ struct ContentView: View {
             }
         }
         .task { await prewarm() }
+        .modifier(SavedFileAlert())
     }
 
     private func activity(for item: SidebarItem) -> SectionActivity {
@@ -323,7 +324,7 @@ private struct SidebarFooter: View {
         VStack(alignment: .leading, spacing: 8) {
             if engine.isRunning {
                 FooterProgress(progress: engine.progress, isStopping: engine.phase == .stopping)
-            } else if let run = engine.run ?? store.history.first, let winner = run.winner(by: metric) {
+            } else if let run = engine.shownRun(in: store.history), let winner = run.winner(by: metric) {
                 Text("LAST WINNER")
                     .font(.system(size: 9.5, weight: .bold))
                     .tracking(0.6)

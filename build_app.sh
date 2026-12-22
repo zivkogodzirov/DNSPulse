@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 APP_NAME="DNS Pulse"
 EXECUTABLE="DNSPulse"
 BUNDLE_ID="app.dnspulse.DNSPulse"
-VERSION="1.1.1"
+VERSION="1.1.2"
 BUILD_NUMBER="$(date +%Y%m%d%H%M)"
 
 # Universal (Apple silicon and Intel) by default. ARCHS=arm64 ./build_app.sh builds for Apple silicon only, faster.
@@ -22,6 +22,8 @@ APP="build/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/$EXECUTABLE" "$APP/Contents/MacOS/$EXECUTABLE"
+# Remove the debug table, which lists the folders the app was built in. strip warns about the signature, which is made below.
+strip -S "$APP/Contents/MacOS/$EXECUTABLE" 2>/dev/null
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 if [ -f Resources/Assets.car ]; then
   cp Resources/Assets.car "$APP/Contents/Resources/Assets.car"

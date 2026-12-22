@@ -102,6 +102,12 @@ struct ResolverIdentity: Sendable {
     var interceptionDetected: Bool?
     var verdict: Verdict = .unreachable
 
+    /// Whether the outgoing address's name was looked up and answered, even if only to say that it has none.
+    var knowsReverseName: Bool { probes.contains { $0.kind == .reverse && $0.result.status.isSuccess } }
+
+    /// Google's answer is what shows whether part of your address is passed on. Without it, nothing is known either way.
+    var knowsSubnet: Bool { probes.contains { $0.kind == .googleEgress && !$0.texts.isEmpty } }
+
     var egressIP: String? { googleEgress ?? akamaiEgress }
     var reverseName: String? { egressIP.flatMap { reverseNames[$0] } ?? reverseNames.values.sorted().first }
 

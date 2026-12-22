@@ -110,6 +110,15 @@ struct DNSServer: Identifiable, Codable, Hashable, Sendable {
         return address
     }
 
+    /// Whether the address is something this protocol can ask: an IP address or host name, or an https:// URL for DoH.
+    var hasUsableAddress: Bool {
+        if isSystem { return true }
+        switch proto {
+        case .udp, .dot: return SocketAddress.isIPAddress(address) || DomainParser.normalize(address) != nil
+        case .doh: return URL(string: address).map { $0.scheme?.lowercased() == "https" && $0.host?.isEmpty == false } ?? false
+        }
+    }
+
     /// Used to skip duplicates when importing.
     var dedupeKey: String { "\(proto.rawValue)|\(address.lowercased())|\(port)|\(isSystem)" }
 }

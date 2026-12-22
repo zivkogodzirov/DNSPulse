@@ -18,6 +18,8 @@ struct DestinationCheck: Codable, Hashable {
     var unreachable: [String] = []
 
     var serverCount: Int { times.count + unreachable.count }
+    /// Nothing connected, so it says nothing about any server and counts as no check. Never saved any more.
+    var isEmpty: Bool { times.isEmpty }
 }
 
 /// What the destination check found, per server and website.
@@ -29,8 +31,6 @@ struct DestinationReport {
         let farther: Int
         /// Average milliseconds more than the nearest server, over `websites`.
         let averageExtra: Double
-        /// Median connection time to the servers it chose.
-        let medianTime: Double
 
         var nearest: Int { websites - farther }
         /// Farther on more than a couple of websites, and either on at least a fifth of them or by 10 ms or more per
@@ -77,7 +77,7 @@ struct DestinationReport {
     var isChecked: Bool { check != nil }
 
     init(run: BenchmarkRun) {
-        check = run.destinationCheck
+        check = run.destinationCheck.flatMap { $0.isEmpty ? nil : $0 }
         let results = run.results
         let addresses = Set(results.flatMap { ($0.destinations ?? [:]).values.flatMap { $0 } })
         canCheck = !addresses.isEmpty
@@ -106,10 +106,8 @@ struct DestinationReport {
                 extras.append(time - best)
                 if Self.isFarther(time, than: best) { farther += 1 }
             }
-            let sorted = perSite.values.sorted()
             summaries[id] = Summary(websites: perSite.count, farther: farther,
-                                    averageExtra: extras.isEmpty ? 0 : extras.reduce(0, +) / Double(extras.count),
-                                    medianTime: LatencyStats.percentile(sorted, 0.5))
+                                    averageExtra: extras.isEmpty ? 0 : extras.reduce(0, +) / Double(extras.count))
         }
 
         self.times = times
@@ -129,10 +127,21 @@ struct DestinationReport {
         return times
     }
 
-    /// The average over every website of `siteTimes`, or nil when none connected.
-    static func averageConnectionTime(of result: ServerResult, in check: DestinationCheck) -> Double? {
-        let times = siteTimes(of: result, in: check)
-        return times.isEmpty ? nil : times.values.reduce(0, +) / Double(times.count)
+    /// The average time to connect to the servers each result sent you to, over every website that at least one of them
+    /// reached. Where a result's own address never connected, it counts as the nearest server plus what that result is
+    /// farther on average: leaving the website out would make a DNS look nearer for not reaching a far-away one.
+    /// Results that reached nothing aren't included.
+    static func connectionTimes(of results: [ServerResult], in check: DestinationCheck) -> [UUID: Double] {
+        let times = results.map { siteTimes(of: $0, in: check) }
+        let nearest = times.reduce(into: [:]) { $0.merge($1, uniquingKeysWith: min) }
+        guard !nearest.isEmpty else { return [:] }
+        let base = nearest.values.reduce(0, +) / Double(nearest.count)
+        var averages: [UUID: Double] = [:]
+        for (result, perSite) in zip(results, times) where !perSite.isEmpty {
+            let extra = perSite.reduce(0) { $0 + $1.value - (nearest[$1.key] ?? $1.value) }
+            averages[result.id] = base + extra / Double(perSite.count)
+        }
+        return averages
     }
 
     static func isFarther(_ time: Double, than nearest: Double) -> Bool {
@@ -220,14 +229,27 @@ final class DestinationChecker: ObservableObject {
     static let parallelism = 8
 
     struct Progress: Equatable {
-        var done = 0
+        var tried = 0
+        var connected = 0
         var total = 0
+        /// Nothing connects any more, so the check waits for the network.
+        var isWaiting = false
 
-        var fraction: Double { total == 0 ? 0 : Double(done) / Double(total) }
+        var fraction: Double { total == 0 ? 0 : Double(tried) / Double(total) }
+    }
+
+    /// Why a check gave nothing to save.
+    enum Problem: Equatable {
+        /// None of the servers, `tried` in all, connected.
+        case reachedNothing(tried: Int)
+        /// The network went away and didn't come back.
+        case networkGone
     }
 
     /// Checks in progress, by test.
     @Published private(set) var progress: [UUID: Progress] = [:]
+    /// What went wrong with a test's latest check. Such a check isn't saved.
+    @Published private(set) var problems: [UUID: Problem] = [:]
     private var tasks: [UUID: Task<Void, Never>] = [:]
 
     func isChecking(_ run: BenchmarkRun) -> Bool { tasks[run.id] != nil }
@@ -238,36 +260,74 @@ final class DestinationChecker: ObservableObject {
         let addresses = run.destinationAddresses
         guard !addresses.isEmpty else { return }
         let id = run.id
+        problems[id] = nil
         progress[id] = Progress(total: addresses.count)
-        tasks[id] = Task { [weak self, weak store] in
-            var check = DestinationCheck()
-            await withTaskGroup(of: (String, Double?).self) { group in
-                var pending = addresses.makeIterator()
-                for _ in 0..<Self.parallelism {
-                    guard let address = pending.next() else { break }
-                    group.addTask { (address, await Self.measure(address)) }
-                }
-                for await (address, time) in group {
-                    if let time { check.times[address] = time } else { check.unreachable.append(address) }
-                    self?.progress[id]?.done += 1
-                    if Task.isCancelled {
-                        group.cancelAll()
-                        continue
-                    }
-                    if let address = pending.next() {
-                        group.addTask { (address, await Self.measure(address)) }
-                    }
+        tasks[id] = Task { [weak store] in
+            var times = await connectTimes(to: addresses, for: id)
+            // While the network is gone for a moment nothing connects, so the ones that didn't get a second chance.
+            let failed = addresses.filter { times[$0] == nil }
+            var hasNetwork = true
+            if !failed.isEmpty, !times.isEmpty {
+                hasNetwork = await waitForNetwork(connectingTo: Array(times.keys), for: id)
+                if hasNetwork {
+                    progress[id]?.tried = times.count
+                    times.merge(await connectTimes(to: failed, for: id)) { first, _ in first }
                 }
             }
-            guard let self else { return }
             tasks[id] = nil
             progress[id] = nil
-            guard !Task.isCancelled, var saved = store?.history.first(where: { $0.id == id }) else { return }
-            check.date = Date()
-            check.unreachable.sort()
-            saved.destinationCheck = check
+            guard !Task.isCancelled else { return }
+            guard hasNetwork, !times.isEmpty else {
+                problems[id] = hasNetwork ? .reachedNothing(tried: addresses.count) : .networkGone
+                return
+            }
+            guard var saved = store?.history.first(where: { $0.id == id }) else { return }
+            saved.destinationCheck = DestinationCheck(times: times, unreachable: addresses.filter { times[$0] == nil })
             store?.updateRun(saved)
         }
+    }
+
+    /// Milliseconds to connect to each address, `parallelism` at a time. Those that didn't connect are left out.
+    private func connectTimes(to addresses: [String], for id: UUID) async -> [String: Double] {
+        var times: [String: Double] = [:]
+        await withTaskGroup(of: (String, Double?).self) { group in
+            var pending = addresses.makeIterator()
+            for _ in 0..<Self.parallelism {
+                guard let address = pending.next() else { break }
+                group.addTask { (address, await Self.measure(address)) }
+            }
+            for await (address, time) in group {
+                times[address] = time
+                progress[id]?.tried += 1
+                progress[id]?.connected += time == nil ? 0 : 1
+                if Task.isCancelled {
+                    group.cancelAll()
+                    continue
+                }
+                if let address = pending.next() {
+                    group.addTask { (address, await Self.measure(address)) }
+                }
+            }
+        }
+        return times
+    }
+
+    /// Waits until a server that connected before does so again. Returns false when none does for as long as a test
+    /// waits, or when the check is stopped.
+    private func waitForNetwork(connectingTo known: [String], for id: UUID) async -> Bool {
+        let end = Date().addingTimeInterval(LookupRunner.longestWait)
+        var turn = 0
+        while !Task.isCancelled {
+            if await Self.measure(known[turn % known.count]) != nil {
+                progress[id]?.isWaiting = false
+                return true
+            }
+            guard Date() < end else { break }
+            progress[id]?.isWaiting = true
+            turn += 1
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return false
     }
 
     /// After a test someone started, when Settings asks for it and the test kept addresses.

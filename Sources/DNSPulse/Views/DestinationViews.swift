@@ -24,6 +24,8 @@ struct DestinationBar: View {
                     checking(progress)
                 } else if let check = report.check {
                     summary(report, check: check)
+                } else if let problem = checker.problems[run.id] ?? run.destinationCheck.map({ .reachedNothing(tried: $0.serverCount) }) {
+                    failed(problem)
                 } else {
                     offer(report)
                 }
@@ -32,21 +34,61 @@ struct DestinationBar: View {
         }
     }
 
-    private func offer(_ report: DestinationReport) -> some View {
-        Group {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Where does each DNS send you?").font(.headline)
-                Text("DNS also picks which of a website's servers you connect to, and a farther one makes every connection slower. This connects to the \(report.addressCount) servers the answers pointed to, usually in under a minute.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    /// The text with its buttons beside it, or below it when there's no room.
+    private func row(@ViewBuilder text: () -> some View, @ViewBuilder buttons: () -> some View) -> some View {
+        let text = VStack(alignment: .leading, spacing: 3, content: text)
+        let buttons = HStack(spacing: 14, content: buttons).fixedSize()
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                text
+                Spacer(minLength: 12)
+                buttons
             }
-            Spacer(minLength: 12)
+            .frame(minWidth: 620, idealWidth: 620, maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 10) {
+                text
+                buttons
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func offer(_ report: DestinationReport) -> some View {
+        row {
+            Text("Where does each DNS send you?").font(.headline)
+            Text("DNS also picks which of a website's servers you connect to, and a farther one makes every connection slower. This connects to the \(Format.count(report.addressCount, "server")) the answers pointed to, usually in under a minute.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } buttons: {
             Button { checker.check(run, store: store) } label: {
                 Label("Check Where They Send You", systemImage: "location.north.line")
             }
             .buttonStyle(.borderedProminent)
             .disabled(engine.isRunning)
+        }
+    }
+
+    private func failed(_ problem: DestinationChecker.Problem) -> some View {
+        let title: String, reason: String
+        switch problem {
+        case .reachedNothing(let tried):
+            title = "None of the websites' servers could be reached"
+            reason = "The answers pointed to \(Format.count(tried, "server")), and none of them connected. "
+                + (run.recordType == .aaaa ? "AAAA lookups give IPv6 addresses, so your network probably has no IPv6." : "Check your internet connection, then try again.")
+        case .networkGone:
+            title = "The check stopped because your connection was gone"
+            reason = "Check your network, then try again."
+        }
+        return row {
+            Text(title).font(.headline)
+            Text("\(reason) Without connection times, this test is ranked by lookup speed alone.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } buttons: {
+            Button("Try Again") { checker.check(run, store: store) }
+                .disabled(engine.isRunning)
         }
     }
 
@@ -56,7 +98,7 @@ struct DestinationBar: View {
                 Text("Checking where each DNS sends you…").font(.headline)
                 ProgressView(value: progress.fraction)
                     .frame(maxWidth: 360)
-                Text("Connected to \(progress.done) of \(progress.total) servers")
+                Text(progress.isWaiting ? "Waiting for the network…" : "Connected to \(progress.connected) of \(Format.count(progress.total, "server"))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -70,15 +112,18 @@ struct DestinationBar: View {
         let bestText = best.flatMap { server in
             report.summaries[server.id].map { " **\(server.name)** chose the nearest servers most often: the nearest on \($0.nearest) of \($0.websites) websites." }
         } ?? ""
-        return Group {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Where each DNS sends you").font(.headline)
-                Text(.init("Connected to the \(check.serverCount) servers the answers pointed to, \(Format.date(check.date)).\(bestText)"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 12)
+        let failedText = switch checker.problems[run.id] {
+        case nil: ""
+        case .reachedNothing: " The latest check couldn't reach any of them, so this one was kept."
+        case .networkGone: " The latest check stopped because your connection was gone, so this one was kept."
+        }
+        return row {
+            Text("Where each DNS sends you").font(.headline)
+            Text(.init("Connected to \(check.times.count) of the \(Format.count(check.serverCount, "server")) the answers pointed to, \(Format.date(check.date)).\(failedText)\(bestText)"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } buttons: {
             Button("Show Connection Times") {
                 source = .connection
                 tab = .websites
@@ -100,11 +145,16 @@ struct DestinationLine: View {
     var body: some View {
         let extra = summary.averageExtra < 0.5 ? "" : " · +\(Format.ms(summary.averageExtra)) on average"
         let whose = isInterceptorsChoice ? " · your network's choice" : ""
-        Label("Nearest server on \(summary.nearest) of \(summary.websites) websites\(extra)\(whose)", systemImage: "location.north.line")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(isFartherThanOthers ? Color.orange : .secondary)
-            .lineLimit(1)
-            .help("Connection time to the servers this DNS sent you to, compared with the nearest any DNS found for each website. Sent farther on \(summary.farther) website\(summary.farther == 1 ? "" : "s"): at least \(Int(DestinationReport.fartherByMs)) ms and \(Int((DestinationReport.fartherByRatio - 1) * 100))% slower to connect to.")
+        let nearest = "\(summary.nearest) of \(Format.count(summary.websites, "website"))"
+        ViewThatFits(in: .horizontal) {
+            Label("Nearest server on \(nearest)\(extra)\(whose)", systemImage: "location.north.line")
+            Label("Nearest server on \(nearest)", systemImage: "location.north.line")
+            Label("Nearest on \(nearest)", systemImage: "location.north.line")
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(isFartherThanOthers ? Color.orange : .secondary)
+        .lineLimit(1)
+        .help("\(isInterceptorsChoice ? "Your network answers plain DNS itself, so it chose these servers. " : "")Connection time to the servers this DNS sent you to, compared with the nearest any DNS found for each website. Sent farther on \(summary.farther) website\(summary.farther == 1 ? "" : "s"): at least \(Int(DestinationReport.fartherByMs)) ms and \(Int((DestinationReport.fartherByRatio - 1) * 100))% slower to connect to.")
     }
 }
 
@@ -143,17 +193,12 @@ struct RankingSwitch: View {
     var body: some View {
         let lookup = store.settings.rankingMetric.needsConnections ? lookupMetric : store.settings.rankingMetric
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Text("Rank by").font(.callout).foregroundStyle(.secondary)
-                Picker("Rank by", selection: choice) {
-                    Text("Lookup only").tag(Choice.lookup)
-                    Text("Lookup + connection").tag(Choice.combined)
-                    Text("Server distance").tag(Choice.distance)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    Text("Rank by").font(.callout).foregroundStyle(.secondary)
+                    picker
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("Lookup only: how fast each DNS answers. Lookup + connection: that plus three trips to the server it sent you to, the closest to which DNS gets pages started soonest. Server distance: only how near those servers are.")
+                picker
             }
             Text(.init(winners(lookup: lookup)))
                 .font(.caption)
@@ -161,6 +206,18 @@ struct RankingSwitch: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var picker: some View {
+        Picker("Rank by", selection: choice) {
+            Text("Lookup only").tag(Choice.lookup)
+            Text("Lookup + connection").tag(Choice.combined)
+            Text("Server distance").tag(Choice.distance)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .help("Lookup only: how fast each DNS answers. Lookup + connection: that plus three trips to the server it sent you to, the closest to which DNS gets pages started soonest. Server distance: only how near those servers are.")
     }
 
     private var choice: Binding<Choice> {

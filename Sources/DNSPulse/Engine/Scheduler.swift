@@ -71,7 +71,8 @@ final class Scheduler: ObservableObject {
     /// Set when a due check was skipped, so it is tried again soon rather than a whole interval later.
     private var retryAt: Date?
     /// No timed checks while the Mac sleeps, nor for a moment after it wakes while its network comes back.
-    private var pausedUntil: Date?
+    private var isAsleep = false
+    private var wokeAt: Date?
     private var timer: Timer?
     private var pendingNetworkCheck: Task<Void, Never>?
     private var subscriptions = Set<AnyCancellable>()
@@ -105,10 +106,13 @@ final class Scheduler: ObservableObject {
             .store(in: &subscriptions)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.publisher(for: NSWorkspace.willSleepNotification)
-            .sink { [weak self] _ in self?.pausedUntil = .distantFuture }
+            .sink { [weak self] _ in self?.isAsleep = true }
             .store(in: &subscriptions)
         workspace.publisher(for: NSWorkspace.didWakeNotification)
-            .sink { [weak self] _ in self?.pausedUntil = Date().addingTimeInterval(Self.networkSettleDelay) }
+            .sink { [weak self] _ in
+                self?.isAsleep = false
+                self?.wokeAt = Date()
+            }
             .store(in: &subscriptions)
 
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
@@ -123,11 +127,13 @@ final class Scheduler: ObservableObject {
     }
 
     /// When the next timed check is due: one interval after the last scheduled run (or the last time the
-    /// schedule fired or changed), but never sooner than a minute after launch.
-    nonisolated static func nextDue(schedule: CheckSchedule, lastScheduledRun: Date?, lastAttempt: Date?, launchedAt: Date) -> Date? {
+    /// schedule fired or changed), but never sooner than a minute after launch. A date in the future, from when the Mac's
+    /// clock was wrong, doesn't count, or it would hold the checks back until then.
+    nonisolated static func nextDue(schedule: CheckSchedule, scheduledRuns: [Date], lastAttempt: Date?, launchedAt: Date, now: Date = Date()) -> Date? {
         guard let interval = schedule.interval else { return nil }
-        let base = [lastScheduledRun, lastAttempt].compactMap { $0 }.max() ?? launchedAt
-        return max(base.addingTimeInterval(interval), launchedAt.addingTimeInterval(launchGrace))
+        let launch = launchedAt <= now ? launchedAt : .distantPast
+        let last = (scheduledRuns + [lastAttempt].compactMap { $0 }).filter { $0 <= now }.max() ?? launch
+        return max(last.addingTimeInterval(interval), launch.addingTimeInterval(launchGrace))
     }
 
     /// Runs one light check now, unless a test is already running.
@@ -144,9 +150,14 @@ final class Scheduler: ObservableObject {
         } else {
             lastSkip = nil
             retryAt = nil
+            let earlierAttempt = lastAttempt
             if trigger == .scheduled { lastAttempt = Date() }
             engine.start(store: store, overrides: .light, options: RunOptions(trigger: trigger, isQuiet: true)) { [weak self] run in
-                self?.finished(run)
+                guard let self else { return }
+                if let run { return finished(run) }
+                lastAttempt = earlierAttempt
+                skip(because: "no DNS server answered")
+                updateNextCheck(schedule: store.settings.schedule)
             }
         }
     }
@@ -159,14 +170,16 @@ final class Scheduler: ObservableObject {
     private func tick() {
         guard let store else { return }
         updateNextCheck(schedule: store.settings.schedule)
-        if let nextCheck, Date() >= nextCheck, Date() >= pausedUntil ?? .distantPast {
-            runCheck(.scheduled)
-        }
+        let now = Date()
+        let justWoke = isAsleep || wokeAt.map { abs(now.timeIntervalSince($0)) < Self.networkSettleDelay } ?? false
+        if let nextCheck, now >= nextCheck, !justWoke { runCheck(.scheduled) }
     }
 
     private func updateNextCheck(schedule: CheckSchedule) {
-        let lastScheduled = store?.history.first { $0.runTrigger == .scheduled }?.date
-        var due = Self.nextDue(schedule: schedule, lastScheduledRun: lastScheduled, lastAttempt: lastAttempt, launchedAt: launchedAt)
+        let scheduled = store?.history.filter { $0.runTrigger == .scheduled }.map(\.date) ?? []
+        var due = Self.nextDue(schedule: schedule, scheduledRuns: scheduled, lastAttempt: lastAttempt, launchedAt: launchedAt)
+        // Later than any retry can be: from when the Mac's clock was wrong (see `nextDue`).
+        if let time = retryAt, time > Date().addingTimeInterval(Self.retryDelay) { retryAt = nil }
         if let scheduled = due, let retryAt { due = max(scheduled, retryAt) }
         if nextCheck != due { nextCheck = due }
     }
@@ -189,8 +202,12 @@ final class Scheduler: ObservableObject {
         // The saved copy carries the network's current ID, which may have changed while the check ran.
         let run = store.history.first { $0.id == run.id } ?? run
         guard store.settings.notifyOnProblems, run.status == .completed else { return }
-        let problems = DNSProblem.find(in: run, history: store.history)
-        guard let alert = DNSProblem.alert(for: problems, networkName: networks?.name(for: run) ?? run.networkName) else { return }
-        Notifier.post(title: alert.title, body: alert.body, id: run.id.uuidString)
+        let name = networks?.name(for: run) ?? run.networkName
+        Task {
+            await CurrentDNSMonitor.shared.refresh()
+            let problems = DNSProblem.find(in: run, history: store.history, dns: CurrentDNSMonitor.shared.current)
+            guard let alert = DNSProblem.alert(for: problems, networkName: name) else { return }
+            Notifier.post(title: alert.title, body: alert.body, id: run.id.uuidString)
+        }
     }
 }

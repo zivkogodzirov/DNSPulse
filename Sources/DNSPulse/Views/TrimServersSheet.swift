@@ -15,6 +15,7 @@ struct TrimServersSheet: View {
     let onApply: (Set<UUID>, TrimAction) -> Void
 
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var dns = CurrentDNSMonitor.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selected = Set<UUID>()
     @State private var action: TrimAction = .switchOff
@@ -22,17 +23,22 @@ struct TrimServersSheet: View {
     @State private var includeOff = false
 
     private var candidates: [ServerRow] {
-        rows.filter { $0.record != nil && (includeOff || $0.server.isEnabled) }
-            .sorted { $0.averageSort > $1.averageSort }
+        let sorted = rows.filter { $0.record != nil && (includeOff || $0.server.isEnabled) }.sorted { $0.averageSort > $1.averageSort }
+        return sorted.filter { $0.record!.isComparable } + sorted.filter { !$0.record!.isComparable }
     }
 
     private var untested: [ServerRow] {
         rows.filter { $0.record == nil && $0.server.isEnabled }
     }
 
-    /// Rows "Select" may pick: switched on, and never your current system DNS (kept as a baseline).
+    /// The DNS your Mac uses, and the one in its network settings, are only removed by hand.
+    private func isKept(_ server: DNSServer) -> Bool {
+        server.isSystem || dns.current.uses(server)
+    }
+
+    /// Rows "Select" may pick.
     private var selectable: [ServerRow] {
-        candidates.filter { $0.server.isEnabled && !$0.server.isSystem }
+        candidates.filter { $0.server.isEnabled && !isKept($0.server) && $0.record?.isComparable == true }
     }
 
     /// Only rows on screen can be acted on, so hiding switched-off servers also drops them from the selection.
@@ -42,9 +48,7 @@ struct TrimServersSheet: View {
 
     var body: some View {
         let list = candidates
-        let averages = list.compactMap { $0.record?.average }.filter(\.isFinite)
-        let low = averages.min() ?? 1
-        let high = averages.max() ?? 1
+        let (low, high) = ServerRow.range(of: list)
 
         VStack(spacing: 0) {
             header
@@ -54,13 +58,13 @@ struct TrimServersSheet: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     sectionTitle("Slowest first · \(scope.summary(on: network))")
                     ForEach(list) { row in
-                        TrimRow(row: row, isSelected: binding(row.id), low: low, high: high)
+                        TrimRow(row: row, isCurrent: dns.current.uses(row.server), isSelected: binding(row.id), low: low, high: high)
                         Divider().padding(.leading, 52)
                     }
                     if !untested.isEmpty {
                         sectionTitle(scope.notTestedLabel(on: network))
                         ForEach(untested) { row in
-                            TrimRow(row: row, isSelected: binding(row.id), low: low, high: high)
+                            TrimRow(row: row, isCurrent: dns.current.uses(row.server), isSelected: binding(row.id), low: low, high: high)
                             Divider().padding(.leading, 52)
                         }
                     }
@@ -109,7 +113,7 @@ struct TrimServersSheet: View {
                 .disabled(selectable.isEmpty)
             Button("Add Unreliable") {
                 selected.formUnion(list.filter { row in
-                    !row.server.isSystem && (row.record.map { $0.successRate < 0.95 } ?? false)
+                    !isKept(row.server) && (row.record.map { $0.successRate < 0.95 } ?? false)
                 }.map(\.id))
             }
             .help("Also select servers that answered less than 95% of lookups")
@@ -181,7 +185,7 @@ struct TrimServersSheet: View {
         return "\(action.title) \(count) Server\(count == 1 ? "" : "s")"
     }
 
-    /// Picks the slowest switched-on servers; your current system DNS is kept as a baseline.
+    /// Picks the slowest switched-on servers.
     private func selectSlowest() {
         selected = Set(selectable.prefix(slowestCount).map(\.id))
     }
@@ -198,6 +202,8 @@ struct TrimServersSheet: View {
 
 private struct TrimRow: View {
     let row: ServerRow
+    /// The DNS this Mac uses now.
+    let isCurrent: Bool
     @Binding var isSelected: Bool
     let low: Double
     let high: Double
@@ -212,7 +218,7 @@ private struct TrimRow: View {
                 HStack(spacing: 6) {
                     Text(row.server.name).fontWeight(.medium).lineLimit(1)
                     ProtocolBadge(proto: row.server.proto)
-                    if row.server.isSystem { TagLabel(text: "CURRENT", color: .blue) }
+                    if isCurrent { TagLabel(text: "CURRENT", color: .blue) }
                     if !row.server.isEnabled { TagLabel(text: "OFF") }
                 }
                 Text(row.server.displayAddress)
@@ -227,8 +233,12 @@ private struct TrimRow: View {
                 if record.hasAnswers {
                     VStack(alignment: .trailing, spacing: 4) {
                         Text(Format.ms(record.average)).font(.body.monospacedDigit().weight(.semibold))
-                        LatencyBar(fraction: Heat.barFraction(for: record.average, low: low, high: high), color: Heat.logColor(for: record.average, low: low, high: high))
-                            .frame(width: 120)
+                        if record.isComparable {
+                            LatencyBar(fraction: Heat.barFraction(for: record.average, low: low, high: high), color: Heat.logColor(for: record.average, low: low, high: high))
+                                .frame(width: 120)
+                        } else {
+                            Text(record.modesNote).font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                     .frame(width: 130, alignment: .trailing)
                 } else {

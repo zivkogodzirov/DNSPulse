@@ -5,10 +5,9 @@ struct BenchmarkView: View {
     @EnvironmentObject private var engine: BenchmarkEngine
 
     var body: some View {
-        // Once a test has finished, its saved copy, which later changes (such as the destination check) are saved into.
-        let shownRun = engine.isRunning
-            ? engine.run ?? store.history.first
-            : engine.run.map { finished in store.history.first { $0.id == finished.id } ?? finished } ?? store.history.first
+        let shownRun = engine.shownRun(in: store.history)
+        // Not once the last test you started is deleted from History.
+        let isLast = engine.run != nil && shownRun?.id == engine.run?.id
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ControlPanel()
@@ -16,11 +15,11 @@ struct BenchmarkView: View {
                     NoticeBanner(text: notice) { engine.notice = nil }
                 }
                 NewNetworkBanner()
-                if engine.phase != .idle, !engine.isRetest {
+                if engine.isRunning || isLast, engine.phase != .idle, !engine.isRetest {
                     ProgressPanel(progress: engine.progress)
                 }
                 if let shownRun {
-                    ResultsView(run: shownRun, isLive: engine.isRunning && !engine.isRetest, isPrevious: engine.run == nil, allowsRetest: true)
+                    ResultsView(run: shownRun, isLive: engine.isLive, isPrevious: !isLast, allowsRetest: true)
                 } else {
                     WelcomePanel()
                 }
@@ -51,7 +50,6 @@ struct BenchmarkView: View {
     }
 }
 
-/// Reports when the enclosing scroll view starts scrolling (true) and when it has been still for a moment (false).
 /// Reports the window's backing scale factor when the view joins a window and whenever the scale changes,
 /// e.g. when the window moves between a Retina and a non-Retina display.
 private struct BackingScaleReader: NSViewRepresentable {
@@ -86,6 +84,7 @@ private struct BackingScaleReader: NSViewRepresentable {
     }
 }
 
+/// Reports when the enclosing scroll view starts scrolling (true) and when it has been still for a moment (false).
 private struct ScrollActivity: NSViewRepresentable {
     let onChange: (Bool) -> Void
 
@@ -151,26 +150,27 @@ private struct ControlPanel: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Find your fastest DNS")
                         .font(.title2.weight(.bold))
-                    HStack(spacing: 6) {
-                        Button { navigator?.show(.servers) } label: {
-                            Label("\(servers) servers", systemImage: "server.rack")
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            lists(servers: servers, sites: sites)
+                            total(servers * sites * rounds, rounds: rounds)
                         }
-                        .buttonStyle(.link)
-                        Text("×")
-                        Button { navigator?.show(.websites) } label: {
-                            Label("\(sites) websites", systemImage: "globe")
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) { lists(servers: servers, sites: sites) }
+                            HStack(spacing: 6) { total(servers * sites * rounds, rounds: rounds) }
                         }
-                        .buttonStyle(.link)
-                        Text("× \(rounds) round\(rounds == 1 ? "" : "s") =")
-                        Text("\((servers * sites * rounds).formatted()) lookups")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.primary)
                     }
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    HStack(spacing: 10) {
-                        NetworkChip()
-                        NetworkCheckLabel()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            NetworkChip()
+                            NetworkCheckLabel()
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            NetworkChip()
+                            NetworkCheckLabel()
+                        }
                     }
                     ActiveResolverLabel()
                 }
@@ -193,60 +193,19 @@ private struct ControlPanel: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 30) {
-                    Field(title: "Rounds", help: "Each round looks up every website on every server once. More rounds give a steadier average.") {
-                        RoundsControl(rounds: $store.settings.rounds)
-                    }
-                    Field(title: "Test mode", help: store.settings.mode.detail) {
-                        Picker("Test mode", selection: $store.settings.mode) {
-                            ForEach(TestMode.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 290)
-                    }
-                    Spacer(minLength: 0)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 30) { mainFields }
+                    VStack(alignment: .leading, spacing: 14) { mainFields }
                 }
 
-                HStack(alignment: .top, spacing: 30) {
-                    Field(title: "Websites per test", help: "Use fewer websites for a quicker test.") {
-                        Picker("Websites", selection: $store.settings.websiteLimit) {
-                            ForEach(websiteOptions, id: \.self) { value in
-                                Text(value == 0 ? "All enabled (\(store.enabledWebsites.count))" : "First \(value)").tag(value)
-                            }
-                            if !websiteOptions.contains(store.settings.websiteLimit) {
-                                Text("First \(store.settings.websiteLimit)").tag(store.settings.websiteLimit)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Field(title: "Record type", help: store.settings.recordType.summary) {
-                        Picker("Record type", selection: $store.settings.recordType) {
-                            ForEach(DNSRecordType.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Field(title: "Timeout", help: "How long to wait for an answer before counting the lookup as failed.") {
-                        Picker("Timeout", selection: $store.settings.timeoutMs) {
-                            ForEach(timeoutOptions, id: \.self) { Text(String(format: "%g s", Double($0) / 1000)).tag($0) }
-                            if !timeoutOptions.contains(store.settings.timeoutMs) {
-                                Text("\(store.settings.timeoutMs) ms").tag(store.settings.timeoutMs)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Field(title: "Parallel", help: "How many websites are looked up at the same time. Lower is gentler on slow connections.") {
-                        Stepper(value: $store.settings.parallelism, in: 1...16) {
-                            Text("\(store.settings.parallelism)").monospacedDigit().frame(minWidth: 18)
+                ViewThatFits(in: .horizontal) {
+                    ForEach([30, 14], id: \.self) { spacing in
+                        HStack(alignment: .top, spacing: spacing) {
+                            otherFields
+                            Spacer(minLength: 0)
+                            PresetsMenu()
                         }
                     }
-                    Spacer(minLength: 0)
-                    PresetsMenu()
                 }
                 // Rebuilt once the window is on a screen, and when it moves to one with another scale: pop-up menus
                 // measured before that stay squeezed to just their arrows on a non-Retina display.
@@ -261,6 +220,83 @@ private struct ControlPanel: View {
             .disabled(engine.isRunning)
         }
         .card(padding: 20)
+    }
+
+    /// "13 servers × 100 websites", with links to both lists.
+    @ViewBuilder
+    private func lists(servers: Int, sites: Int) -> some View {
+        Button { navigator?.show(.servers) } label: {
+            Label(Format.count(servers, "server"), systemImage: "server.rack")
+        }
+        .buttonStyle(.link)
+        Text("×")
+        Button { navigator?.show(.websites) } label: {
+            Label(Format.count(sites, "website"), systemImage: "globe")
+        }
+        .buttonStyle(.link)
+    }
+
+    @ViewBuilder
+    private func total(_ lookups: Int, rounds: Int) -> some View {
+        Text("× \(Format.count(rounds, "round")) =")
+        Text(Format.count(lookups, "lookup"))
+            .fontWeight(.semibold)
+            .foregroundStyle(.primary)
+    }
+
+    @ViewBuilder
+    private var mainFields: some View {
+        Field(title: "Rounds", help: "Each round looks up every website on every server once. More rounds give a steadier average.") {
+            RoundsControl(rounds: $store.settings.rounds)
+        }
+        Field(title: "Test mode", help: store.settings.mode.detail) {
+            Picker("Test mode", selection: $store.settings.mode) {
+                ForEach(TestMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 290)
+        }
+    }
+
+    @ViewBuilder
+    private var otherFields: some View {
+        Field(title: "Websites per test", help: "Use fewer websites for a quicker test.") {
+            Picker("Websites", selection: $store.settings.websiteLimit) {
+                ForEach(websiteOptions, id: \.self) { value in
+                    Text(value == 0 ? "All enabled (\(store.enabledWebsites.count))" : "First \(value)").tag(value)
+                }
+                if !websiteOptions.contains(store.settings.websiteLimit) {
+                    Text("First \(store.settings.websiteLimit)").tag(store.settings.websiteLimit)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        Field(title: "Record type", help: store.settings.recordType.summary) {
+            Picker("Record type", selection: $store.settings.recordType) {
+                ForEach(DNSRecordType.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        Field(title: "Timeout", help: "How long to wait for an answer before counting the lookup as failed.") {
+            Picker("Timeout", selection: $store.settings.timeoutMs) {
+                ForEach(timeoutOptions, id: \.self) { Text(String(format: "%g s", Double($0) / 1000)).tag($0) }
+                if !timeoutOptions.contains(store.settings.timeoutMs) {
+                    Text("\(store.settings.timeoutMs) ms").tag(store.settings.timeoutMs)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        Field(title: "Parallel", help: "How many websites are looked up at the same time. Lower is gentler on slow connections.") {
+            Stepper(value: $store.settings.parallelism, in: 1...16) {
+                Text("\(store.settings.parallelism)").monospacedDigit().frame(minWidth: 18)
+            }
+        }
     }
 }
 
@@ -282,7 +318,7 @@ private struct NetworkCheckLabel: View {
             }
         }
         .font(.caption.weight(.medium))
-        .help("DNS Pulse sends one lookup to \(InterceptionCheck.probeAddress), an address where no server exists. If it is answered, something on your network is intercepting DNS.")
+        .help(InterceptionCheck.explanation)
     }
 }
 
@@ -297,6 +333,7 @@ private struct Field<Content: View>: View {
                 .font(.system(size: 10, weight: .semibold))
                 .tracking(0.6)
                 .foregroundStyle(.secondary)
+                .fixedSize()
             content
         }
         .help(help ?? "")
@@ -323,6 +360,7 @@ private struct RoundsControl: View {
                     .buttonStyle(ChipButtonStyle(isSelected: rounds == value))
             }
         }
+        .fixedSize()
     }
 }
 
@@ -363,7 +401,8 @@ private struct ProgressPanel: View {
         case .preparing: "Preparing servers…"
         case .warmingUp: "Warming up resolvers…"
         case .running:
-            "Testing — round \(max(progress.currentRound, 1)) of \(engine.run?.rounds ?? 1)"
+            "Testing — round \(max(progress.currentRound, 1)) of \(engine.rounds)"
+        case .waitingForNetwork: "Waiting for the network…"
         case .stopping: "Stopping…"
         case .finished: "Test complete"
         case .cancelled: "Test stopped"
@@ -377,7 +416,7 @@ private struct ProgressPanel: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text(title).font(.headline)
-                    if let trigger = engine.run?.runTrigger {
+                    if let trigger = engine.trigger {
                         TagLabel(text: "AUTO", color: .purple)
                             .help(trigger.title)
                     }
@@ -397,7 +436,7 @@ private struct ProgressPanel: View {
                         Label("about \(Format.duration(remaining)) left", systemImage: "hourglass")
                     }
                     if engine.isRunning, !progress.currentDomain.isEmpty {
-                        Label(progress.currentDomain, systemImage: "globe")
+                        Label(DomainParser.readable(progress.currentDomain), systemImage: "globe")
                             .lineLimit(1)
                     }
                 }
