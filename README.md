@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/zivkogodzirov/DNSPulse/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/zivkogodzirov/DNSPulse?label=download&color=2563EB"></a>
+  <a href="https://github.com/zivkogodzirov/DNSPulse/actions/workflows/tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/zivkogodzirov/DNSPulse/tests.yml?branch=main&label=tests"></a>
   <img alt="macOS 14 or later" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple">
   <img alt="Swift 5.10" src="https://img.shields.io/badge/Swift-5.10-F05138?logo=swift&logoColor=white">
   <img alt="Apple silicon and Intel" src="https://img.shields.io/badge/Apple%20silicon%20%2B%20Intel-universal-555555">
@@ -24,7 +25,7 @@
 
 ## Download
 
-1. Download **DNS-Pulse-1.1.2.dmg** from the [latest release](https://github.com/zivkogodzirov/DNSPulse/releases/latest).
+1. Download **DNS-Pulse-1.1.3.dmg** from the [latest release](https://github.com/zivkogodzirov/DNSPulse/releases/latest).
 2. Open it and drag **DNS Pulse** into **Applications**.
 3. Open DNS Pulse from Applications.
 
@@ -48,7 +49,8 @@ xattr -dr com.apple.quarantine "/Applications/DNS Pulse.app"
 
 ## Why DNS Pulse
 
-- **Fair races.** Every website is looked up on every server at the same moment, so all servers see the same network conditions.
+- **Fair races.** Every website is looked up on every server at the same moment, in a new random order each time, so all
+  servers see the same network conditions and none gets a head start.
 - **Honest answers.** Differences come with 95% confidence ranges, and statistical tests separate a real winner from
   measurement noise. When two servers can't be told apart, DNS Pulse says so instead of crowning one.
 - **It notices when your network cheats.** Many routers and ISPs answer all plain DNS themselves, whatever server you ask.
@@ -158,6 +160,16 @@ open "build/DNS Pulse.app"
   where to drag the app. It uses [dmgbuild](https://github.com/dmgbuild/dmgbuild), installed on first run into `build/.venv`.
 - Open `Package.swift` in Xcode to work on the code.
 
+### Tests
+
+```bash
+swift test
+```
+
+The tests cover the DNS packets, the statistics (against published examples), who wins and when servers tie, old and
+damaged saved files, and whole test runs against small DNS servers that run on your Mac. They don't need the internet and
+never touch your saved tests. GitHub runs them, and builds the app, on every push and pull request.
+
 ### Command line
 
 ```bash
@@ -176,6 +188,7 @@ Sources/DNSPulse/
   Models/     servers, websites, settings, results, comparison, persistence
   Views/      SwiftUI screens and components
   Support/    statistics, formatting, profiles, import and export
+Tests/        automatic tests
 scripts/      icon rendering and disk image packaging
 ```
 

@@ -37,7 +37,7 @@ enum Statistics {
         let total = attemptsA + attemptsB
         guard attemptsA > 0, attemptsB > 0, failures > 0, failures < total else { return 1 }
         func logChoose(_ n: Int, _ k: Int) -> Double {
-            lgamma(Double(n + 1)) - lgamma(Double(k + 1)) - lgamma(Double(n - k + 1))
+            logGamma(Double(n + 1)) - logGamma(Double(k + 1)) - logGamma(Double(n - k + 1))
         }
         let logAll = logChoose(total, failures)
         func probability(_ k: Int) -> Double { exp(logChoose(attemptsA, k) + logChoose(attemptsB, failures - k) - logAll) }
@@ -73,12 +73,18 @@ enum Statistics {
     static func regularizedIncompleteBeta(_ x: Double, a: Double, b: Double) -> Double {
         if x <= 0 { return 0 }
         if x >= 1 { return 1 }
-        let front = exp(lgamma(a + b) - lgamma(a) - lgamma(b) + a * log(x) + b * log(1 - x))
+        let logBeta = logGamma(a) + logGamma(b) - logGamma(a + b)
+        let logPowers: Double = a * log(x) + b * log(1 - x)
+        let front = exp(logPowers - logBeta)
         if x < (a + 1) / (a + b + 2) {
             return front * betaContinuedFraction(x, a: a, b: b) / a
         }
         return 1 - front * betaContinuedFraction(1 - x, a: b, b: a) / b
     }
+
+    /// `lgamma` for Double only. Foundation has it for several types, and Xcode 26.6 gives up on a long formula that
+    /// leaves the choice open each time.
+    private static func logGamma(_ x: Double) -> Double { lgamma(x) }
 
     private static func betaContinuedFraction(_ x: Double, a: Double, b: Double) -> Double {
         let tiny = 1e-300

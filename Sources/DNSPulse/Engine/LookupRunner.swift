@@ -9,7 +9,14 @@ struct BenchmarkTurn: Sendable {
     }
 
     let round: Int
+    /// In random order: the first to leave can get its answer up to a millisecond sooner, so with a fixed order the same
+    /// server would have that head start every time.
     let lookups: [Lookup]
+
+    init(round: Int, lookups: [Lookup]) {
+        self.round = round
+        self.lookups = lookups.shuffled()
+    }
 }
 
 /// Runs a test's turns, `parallelism` at a time and at least the test's pause apart, for the app and the command line.

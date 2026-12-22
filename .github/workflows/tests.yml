@@ -1,0 +1,22 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Test and build
+    # An Intel Mac: GitHub often has no Apple silicon one free, and then it cancels the run.
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the tests
+        run: swift test
+      - name: Build the app
+        run: ./build_app.sh
